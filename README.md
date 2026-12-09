@@ -2,6 +2,8 @@
 
 **Understand the Story. Measure the Impact.**
 
+🔗 **Live Website:** [https://ais-pre-6e4xjxcmq6irzbohwcnzgk-41560613071.asia-northeast1.run.app](https://ais-pre-6e4xjxcmq6irzbohwcnzgk-41560613071.asia-northeast1.run.app)
+
 StoryPulse AI is a full-stack B2B SaaS audience retention and storytelling intelligence platform built for microdrama production studios, vertical-video companies, and short-form episodic producers.
 
 ## Architecture
