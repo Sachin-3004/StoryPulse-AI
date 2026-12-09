@@ -1,0 +1,6 @@
+{
+  "name": "StoryPulse AI",
+  "description": "AI-powered audience retention and storytelling intelligence platform for microdrama production studios and short-form episodic producers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
