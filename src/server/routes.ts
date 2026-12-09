@@ -14,6 +14,7 @@ import {
   experimentResults,
   experiments,
   notifications,
+  pilotFeedback,
   reports,
   retentionPoints,
   scripts,
@@ -39,19 +40,51 @@ import {
 import {
   type EpisodeMetricSummary,
   type RetentionPointInput,
+  METRIC_DEFINITIONS,
+  calculateAverageRetention,
   calculateCompletionRate,
+  calculateContinuationRate,
   calculateDropOffSegments,
   calculatePaywallConversionRate,
+  calculateRewatchRate,
   classifyRetention,
+  escapeCsvCell,
   generateRetentionIntelligence,
   validateAnalyticsCsv,
 } from './analytics-engine.ts';
 import {
-  type ScriptAnalysisResult,
+  COMPARISON_DESIGNS,
+  COMPARISON_DESIGN_META,
+  CREATIVE_CHANGE_CATEGORIES,
+  CREATIVE_CHANGE_CATEGORY_META,
+  EXPERIMENT_METRIC_OPTIONS,
+  computeExperimentResultDelta,
+  getComparisonDesignMeta,
+  summarizeExperimentOutcomes,
+} from './experiment-engine.ts';
+import {
+  PILOT_FEEDBACK_CATEGORIES,
+  PILOT_FEEDBACK_STATUSES,
+  evaluatePilotReadiness,
+  summarizePilotFeedback,
+} from './pilot-engine.ts';
+import {
+  type ScoreDimension,
+  type StoredAnalysisLike,
+  CORRELATION_CONFIDENCE_TAXONOMY,
+  STORY_AI_SCORING_RUBRIC,
   analyzeScriptWithGemini,
+  assessCorrelationReadiness,
+  compareScriptAnalyses,
+  computeOverallEditorialScore,
   generateCombinedIntelligenceWithGemini,
+  normalizeConfidenceLevel,
 } from './ai-story-engine.ts';
-import { MAX_SCRIPT_BYTES, extractScriptTextFromBuffer } from './document-parser.ts';
+import {
+  MAX_SCRIPT_BYTES,
+  extractScriptTextFromBuffer,
+  validateScriptText,
+} from './document-parser.ts';
 import { DEMO_USER_EMAIL, DEMO_WORKSPACE_SLUG, ensureDemoWorkspaceSeeded } from './seed-demo.ts';
 
 const uploadCsv = multer({
@@ -79,11 +112,96 @@ function makeSlug(name: string): string {
   return `${base || 'studio'}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
+type DataSourceFilter = 'uploaded' | 'demo' | 'all';
+
+function parseDataSourceParam(raw: unknown): DataSourceFilter | undefined {
+  if (raw === 'uploaded' || raw === 'demo' || raw === 'all') return raw;
+  return undefined;
+}
+
+async function resolveWorkspaceDataSource(
+  workspaceId: number,
+  requested?: DataSourceFilter,
+  seriesId?: number
+) {
+  const baseCond = seriesId
+    ? and(eq(episodeAnalytics.workspaceId, workspaceId), eq(episodeAnalytics.seriesId, seriesId))
+    : eq(episodeAnalytics.workspaceId, workspaceId);
+
+  const distinctFlags = await db
+    .select({ isDemoData: episodeAnalytics.isDemoData })
+    .from(episodeAnalytics)
+    .where(baseCond);
+
+  const hasDemoData = distinctFlags.some((r) => r.isDemoData);
+  const hasUploadedData = distinctFlags.some((r) => !r.isDemoData);
+
+  const datasets = await db
+    .select({
+      id: analyticsImports.id,
+      fileName: analyticsImports.fileName,
+      datasetLabel: analyticsImports.datasetLabel,
+      seriesId: analyticsImports.seriesId,
+      rowCount: analyticsImports.rowCount,
+      validRows: analyticsImports.validRows,
+      warningRows: analyticsImports.warningRows,
+      errorRows: analyticsImports.errorRows,
+      isDemoData: analyticsImports.isDemoData,
+      createdAt: analyticsImports.createdAt,
+    })
+    .from(analyticsImports)
+    .where(eq(analyticsImports.workspaceId, workspaceId))
+    .orderBy(desc(analyticsImports.createdAt))
+    .limit(25);
+
+  let activeSource: DataSourceFilter;
+  if (requested) {
+    activeSource = requested;
+  } else if (hasUploadedData) {
+    // Never silently mix real studio uploads with demo data
+    activeSource = 'uploaded';
+  } else if (hasDemoData) {
+    activeSource = 'demo';
+  } else {
+    activeSource = 'uploaded';
+  }
+
+  const sourceLabel =
+    !hasDemoData && !hasUploadedData
+      ? 'No Dataset Uploaded'
+      : activeSource === 'uploaded'
+        ? hasUploadedData
+          ? 'Uploaded Dataset'
+          : 'No Uploaded Dataset'
+        : activeSource === 'demo'
+          ? 'Simulated Demo Data'
+          : hasDemoData && hasUploadedData
+            ? 'Combined (Demo + Uploaded)'
+            : hasUploadedData
+              ? 'Uploaded Dataset'
+              : 'Simulated Demo Data';
+
+  return {
+    hasDemoData,
+    hasUploadedData,
+    activeSource,
+    sourceLabel,
+    datasets,
+  };
+}
+
 async function buildEpisodeMetricSummaries(
   workspaceId: number,
   strongThreshold: number,
   weakThreshold: number,
-  filters?: { seriesId?: number; episodeIds?: number[]; startDate?: string; endDate?: string }
+  filters?: {
+    seriesId?: number;
+    episodeIds?: number[];
+    startDate?: string;
+    endDate?: string;
+    dataSource?: DataSourceFilter;
+    importId?: number;
+  }
 ): Promise<EpisodeMetricSummary[]> {
   const conditions = [eq(episodeAnalytics.workspaceId, workspaceId)];
   if (filters?.seriesId) {
@@ -92,16 +210,26 @@ async function buildEpisodeMetricSummaries(
   if (filters?.episodeIds && filters.episodeIds.length > 0) {
     conditions.push(inArray(episodeAnalytics.episodeId, filters.episodeIds));
   }
+  if (filters?.dataSource === 'uploaded') {
+    conditions.push(eq(episodeAnalytics.isDemoData, false));
+  } else if (filters?.dataSource === 'demo') {
+    conditions.push(eq(episodeAnalytics.isDemoData, true));
+  }
+  if (filters?.importId) {
+    conditions.push(eq(episodeAnalytics.importId, filters.importId));
+  }
 
   const analyticsRows = await db
     .select({
       ea: episodeAnalytics,
       ep: episodes,
       sr: series,
+      datasetLabel: analyticsImports.datasetLabel,
     })
     .from(episodeAnalytics)
     .innerJoin(episodes, eq(episodeAnalytics.episodeId, episodes.id))
     .innerJoin(series, eq(episodeAnalytics.seriesId, series.id))
+    .leftJoin(analyticsImports, eq(episodeAnalytics.importId, analyticsImports.id))
     .where(and(...conditions))
     .orderBy(episodes.episodeNumber, desc(episodeAnalytics.date));
 
@@ -148,7 +276,7 @@ async function buildEpisodeMetricSummaries(
 
   return Array.from(latestByEpisode.values())
     .sort((a, b) => a.ep.episodeNumber - b.ep.episodeNumber)
-    .map(({ ea, ep, sr }) => {
+    .map(({ ea, ep, sr, datasetLabel }) => {
       const pts = pointsByEaId.get(ea.id) ?? [];
       const dropOffs = calculateDropOffSegments(pts);
       const largestDrop = dropOffs.find((d) => d.isLargestDrop) ?? null;
@@ -157,8 +285,17 @@ async function buildEpisodeMetricSummaries(
         ea.completionRate,
         ea.averageWatchDurationSeconds,
         ea.episodeDurationSeconds ?? ep.durationSeconds,
-        ret100
+        ret100,
+        ea.completedViews,
+        ea.views
       );
+      const avgRetention = ea.averageRetentionPercent ?? calculateAverageRetention(pts);
+      const continuationRate = calculateContinuationRate(
+        ea.nextEpisodeContinuationRate,
+        ea.nextEpisodeViews,
+        ea.views
+      );
+      const rewatchRate = calculateRewatchRate(ea.rewatchRate, ea.rewatches, ea.views);
       const paywallConversionRate = calculatePaywallConversionRate(
         ea.paywallViews,
         ea.paidConversions
@@ -169,14 +306,20 @@ async function buildEpisodeMetricSummaries(
         episodeTitle: ep.title,
         seriesId: sr.id,
         seriesTitle: sr.title,
+        importId: ea.importId,
+        datasetLabel: datasetLabel ?? (ea.isDemoData ? 'Simulated Demo Data' : 'Uploaded Dataset'),
         date: ea.date,
         views: ea.views,
         uniqueViewers: ea.uniqueViewers,
+        completedViews: ea.completedViews,
+        nextEpisodeViews: ea.nextEpisodeViews,
+        rewatches: ea.rewatches,
         averageWatchDurationSeconds: ea.averageWatchDurationSeconds,
         episodeDurationSeconds: ea.episodeDurationSeconds ?? ep.durationSeconds,
         completionRate,
-        rewatchRate: ea.rewatchRate,
-        nextEpisodeContinuationRate: ea.nextEpisodeContinuationRate,
+        averageRetentionPercent: avgRetention,
+        rewatchRate,
+        nextEpisodeContinuationRate: continuationRate,
         paywallViews: ea.paywallViews,
         paidConversions: ea.paidConversions,
         paywallConversionRate,
@@ -663,8 +806,14 @@ export function createApiRouter(): Router {
       const episodeId = req.query.episodeId && /^\d+$/.test(String(req.query.episodeId))
         ? Number(req.query.episodeId)
         : undefined;
+      const importId = req.query.importId && /^\d+$/.test(String(req.query.importId))
+        ? Number(req.query.importId)
+        : undefined;
       const startDate = typeof req.query.startDate === 'string' && req.query.startDate ? req.query.startDate : undefined;
       const endDate = typeof req.query.endDate === 'string' && req.query.endDate ? req.query.endDate : undefined;
+      const requestedSource = parseDataSourceParam(req.query.dataSource);
+
+      const dataSourceMeta = await resolveWorkspaceDataSource(wsId, requestedSource, seriesId);
 
       const allSeries = await db.select().from(series).where(eq(series.workspaceId, wsId)).orderBy(series.id);
       const allEpisodes = await db
@@ -682,6 +831,8 @@ export function createApiRouter(): Router {
           episodeIds: episodeId ? [episodeId] : undefined,
           startDate,
           endDate,
+          dataSource: importId ? undefined : dataSourceMeta.activeSource,
+          importId,
         }
       );
 
@@ -691,13 +842,7 @@ export function createApiRouter(): Router {
         req.workspace!.retentionWeakThreshold
       );
 
-      const watchDurations = summaries
-        .map((s) => s.averageWatchDurationSeconds)
-        .filter((v): v is number => v !== null);
-      const avgWatchDurationSeconds =
-        watchDurations.length > 0
-          ? Math.round(watchDurations.reduce((a, b) => a + b, 0) / watchDurations.length)
-          : null;
+      const avgWatchDurationSeconds = seriesStats.meanWatchDurationSeconds;
 
       // Period comparison (first half vs second half of chronological records when >= 4 records exist)
       const byDate = [...summaries].sort((a, b) => a.date.localeCompare(b.date));
@@ -734,6 +879,7 @@ export function createApiRouter(): Router {
         episodeLabel: `Ep ${String(e.episodeNumber).padStart(2, '0')}`,
         episodeTitle: e.episodeTitle,
         completionRate: e.completionRate,
+        averageRetentionPercent: e.averageRetentionPercent,
         retention10s: e.retentionPoints.find((p) => p.label === '10s')?.retentionPercent ?? null,
         retention50: e.retentionPoints.find((p) => p.label === '50%')?.retentionPercent ?? null,
         views: e.views,
@@ -746,6 +892,8 @@ export function createApiRouter(): Router {
         title: e.episodeTitle,
         views: e.views,
         completionRate: e.completionRate,
+        averageRetentionPercent: e.averageRetentionPercent,
+        rewatchRate: e.rewatchRate,
         continuationRate: e.nextEpisodeContinuationRate,
         paywallConversionRate: e.paywallConversionRate,
         paywallViews: e.paywallViews,
@@ -756,6 +904,7 @@ export function createApiRouter(): Router {
           ? `${e.largestDropSegment.fromLabel} → ${e.largestDropSegment.toLabel}`
           : null,
         classification: e.retentionClassification,
+        isDemoData: e.isDemoData,
       }));
 
       // Aggregate major drop-off windows across selected episodes
@@ -776,7 +925,9 @@ export function createApiRouter(): Router {
 
       return res.json({
         workspace: req.workspace,
-        isDemoDataset: req.workspace!.isDemo || summaries.every((s) => s.isDemoData),
+        isDemoDataset: dataSourceMeta.activeSource === 'demo' && summaries.every((s) => s.isDemoData),
+        dataSourceMeta,
+        metricDefinitions: METRIC_DEFINITIONS,
         filters: {
           seriesList: allSeries.map((s) => ({ id: s.id, title: s.title, isDemoData: s.isDemoData })),
           episodesList: allEpisodes.map((e) => ({
@@ -789,10 +940,13 @@ export function createApiRouter(): Router {
         kpis: {
           totalSeries: allSeries.length,
           totalEpisodes: allEpisodes.length,
+          trackedAnalyticsEpisodes: summaries.length,
           totalViews: seriesStats.totalViews,
           avgCompletionRate: seriesStats.meanCompletionRate,
+          avgRetentionPercent: seriesStats.meanRetentionPercent,
           avgWatchDurationSeconds,
           avgContinuationRate: seriesStats.meanContinuationRate,
+          avgRewatchRate: seriesStats.meanRewatchRate,
           paywallConversionRate: seriesStats.overallPaywallConversionRate,
           estimatedRevenue: seriesStats.totalRevenue,
         },
@@ -1158,6 +1312,63 @@ export function createApiRouter(): Router {
   // ==========================================================================
   // ANALYTICS CSV VALIDATION, IMPORT, EXPORT & RETENTION INTELLIGENCE
   // ==========================================================================
+  router.get('/analytics/datasets', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
+    try {
+      const wsId = req.workspace!.id;
+      const meta = await resolveWorkspaceDataSource(wsId, parseDataSourceParam(req.query.dataSource));
+      return res.json({
+        ...meta,
+        metricDefinitions: METRIC_DEFINITIONS,
+      });
+    } catch (error) {
+      console.error('List datasets error:', error);
+      return res.status(500).json({ error: 'Unable to load workspace datasets.' });
+    }
+  });
+
+  router.delete(
+    '/analytics/datasets/:importId',
+    requireAuth,
+    requireWorkspace(ADMIN_ROLES),
+    async (req: AuthedRequest, res) => {
+      const importId = Number(req.params.importId);
+      if (!Number.isInteger(importId) || importId <= 0) {
+        return res.status(400).json({ error: 'Invalid dataset import ID.' });
+      }
+      try {
+        const wsId = req.workspace!.id;
+        const [imp] = await db
+          .select()
+          .from(analyticsImports)
+          .where(and(eq(analyticsImports.id, importId), eq(analyticsImports.workspaceId, wsId)))
+          .limit(1);
+        if (!imp) return res.status(404).json({ error: 'Dataset import not found in this workspace.' });
+
+        await db
+          .delete(episodeAnalytics)
+          .where(and(eq(episodeAnalytics.workspaceId, wsId), eq(episodeAnalytics.importId, importId)));
+        await db
+          .delete(analyticsImports)
+          .where(and(eq(analyticsImports.id, importId), eq(analyticsImports.workspaceId, wsId)));
+
+        await recordAuditLog({
+          workspaceId: wsId,
+          userId: req.authUser!.id,
+          action: 'analytics.dataset_deleted',
+          resourceType: 'analytics_import',
+          resourceId: importId,
+          details: { fileName: imp.fileName, datasetLabel: imp.datasetLabel },
+          ipAddress: req.ip,
+        });
+
+        return res.json({ deleted: true, importId });
+      } catch (error) {
+        console.error('Delete dataset error:', error);
+        return res.status(500).json({ error: 'Unable to delete dataset.' });
+      }
+    }
+  );
+
   router.post(
     '/analytics/validate-csv',
     requireAuth,
@@ -1165,6 +1376,16 @@ export function createApiRouter(): Router {
     uploadCsv.single('file'),
     async (req: AuthedRequest, res) => {
       try {
+        if (req.file) {
+          const lower = req.file.originalname.toLowerCase();
+          if (!lower.endsWith('.csv')) {
+            return res.status(400).json({ error: 'Unsupported file format. Please upload a .csv file.' });
+          }
+          if (req.file.buffer.includes(0)) {
+            return res.status(400).json({ error: 'File appears to be binary rather than UTF-8 CSV text.' });
+          }
+        }
+
         const csvText = req.file
           ? req.file.buffer.toString('utf8')
           : typeof req.body?.csvText === 'string'
@@ -1174,6 +1395,9 @@ export function createApiRouter(): Router {
         if (!csvText.trim()) {
           return res.status(400).json({ error: 'No CSV content provided.' });
         }
+        if (Buffer.byteLength(csvText, 'utf8') > 5 * 1024 * 1024) {
+          return res.status(413).json({ error: 'CSV exceeds the 5 MB upload limit.' });
+        }
 
         let customMapping: Record<string, string | null> | undefined;
         if (req.body?.mapping) {
@@ -1182,9 +1406,38 @@ export function createApiRouter(): Router {
         }
 
         const report = validateAnalyticsCsv(csvText, customMapping);
+        const seriesId = req.body?.seriesId && /^\d+$/.test(String(req.body.seriesId))
+          ? Number(req.body.seriesId)
+          : null;
+        const contentHash = crypto
+          .createHash('sha256')
+          .update(`${seriesId ?? 'any'}::${csvText.trim()}`)
+          .digest('hex');
+
+        const existingImports = await db
+          .select({
+            id: analyticsImports.id,
+            fileName: analyticsImports.fileName,
+            datasetLabel: analyticsImports.datasetLabel,
+            createdAt: analyticsImports.createdAt,
+          })
+          .from(analyticsImports)
+          .where(
+            and(
+              eq(analyticsImports.workspaceId, req.workspace!.id),
+              eq(analyticsImports.contentHash, contentHash)
+            )
+          )
+          .orderBy(desc(analyticsImports.createdAt))
+          .limit(1);
+
         return res.json({
           fileName: req.file?.originalname || req.body?.fileName || 'uploaded_analytics.csv',
+          contentHash,
+          duplicateImportDetected: existingImports.length > 0,
+          previousImport: existingImports[0] ?? null,
           ...report,
+          metricDefinitions: METRIC_DEFINITIONS,
           previewRows: report.validRows.slice(0, 25),
         });
       } catch (error) {
@@ -1223,6 +1476,9 @@ export function createApiRouter(): Router {
         if (!csvText.trim()) {
           return res.status(400).json({ error: 'No CSV content provided.' });
         }
+        if (Buffer.byteLength(csvText, 'utf8') > 5 * 1024 * 1024) {
+          return res.status(413).json({ error: 'CSV exceeds the 5 MB upload limit.' });
+        }
 
         const customMapping = req.body?.mapping
           ? typeof req.body.mapping === 'string'
@@ -1237,9 +1493,19 @@ export function createApiRouter(): Router {
             validation: report,
           });
         }
+        if (
+          report.ambiguousMappings.length > 0 &&
+          req.body?.confirmMapping !== true &&
+          req.body?.confirmMapping !== 'true'
+        ) {
+          return res.status(400).json({
+            error: 'Ambiguous columns detected. Please confirm or manually assign ambiguous column mappings before importing.',
+            validation: report,
+          });
+        }
         if (report.errors.length > 0 && req.body?.allowPartial !== 'true' && req.body?.allowPartial !== true) {
           return res.status(400).json({
-            error: `Import blocked: ${report.errors.length} validation error(s) found. Resolve errors or explicitly confirm valid-rows-only import.`,
+            error: `Import blocked: ${report.errors.length} validation error(s) found across ${report.rejectedRowNumbers.length} row(s). Resolve errors or explicitly confirm valid-rows-only import.`,
             validation: report,
           });
         }
@@ -1247,23 +1513,143 @@ export function createApiRouter(): Router {
           return res.status(400).json({ error: 'No valid rows available to import.', validation: report });
         }
 
+        const contentHash = crypto
+          .createHash('sha256')
+          .update(`${seriesId}::${csvText.trim()}`)
+          .digest('hex');
+
+        const allowDuplicate = req.body?.allowDuplicateImport === true || req.body?.allowDuplicateImport === 'true';
+        if (!allowDuplicate) {
+          const [dup] = await db
+            .select({ id: analyticsImports.id, fileName: analyticsImports.fileName })
+            .from(analyticsImports)
+            .where(
+              and(
+                eq(analyticsImports.workspaceId, req.workspace!.id),
+                eq(analyticsImports.contentHash, contentHash)
+              )
+            )
+            .limit(1);
+          if (dup) {
+            return res.status(409).json({
+              error: `This exact CSV dataset was already imported as "${dup.fileName}". Confirm re-import if you want to overwrite existing dates.`,
+              duplicateImportId: dup.id,
+            });
+          }
+        }
+
         const fileName = req.file?.originalname || req.body?.fileName || 'analytics_import.csv';
+        const datasetLabel =
+          typeof req.body?.datasetLabel === 'string' && req.body.datasetLabel.trim()
+            ? req.body.datasetLabel.trim().slice(0, 120)
+            : fileName.replace(/\.csv$/i, '');
+
         const [importRecord] = await db
           .insert(analyticsImports)
           .values({
             workspaceId: req.workspace!.id,
             seriesId,
             fileName,
+            datasetLabel,
+            contentHash,
             rowCount: report.totalRows,
             validRows: report.validRows.length,
-            errorRows: report.errors.length,
+            warningRows: report.warningRowNumbers.length,
+            errorRows: report.rejectedRowNumbers.length,
+            validationSummary: {
+              mapping: report.suggestedMapping,
+              warningCount: report.warnings.length,
+              errorCount: report.errors.length,
+              duplicateCount: report.duplicateRows.length,
+              missingOptionalFields: report.missingValueSummary
+                .filter((m) => m.missingCount === report.totalRows)
+                .map((m) => m.field),
+            },
             status: 'completed',
             isDemoData: false,
             uploadedByUserId: req.authUser!.id,
           })
           .returning();
 
-        for (const row of report.validRows) {
+        // If viewer_id was supplied (multiple rows per episode/date), aggregate deterministically by (episodeNumber, date)
+        const groupedMap = new Map<string, (typeof report.validRows)[number][]>();
+        for (const r of report.validRows) {
+          const key = `${r.episodeNumber}::${r.date}`;
+          const list = groupedMap.get(key) ?? [];
+          list.push(r);
+          groupedMap.set(key, list);
+        }
+
+        let persistedCount = 0;
+        for (const rows of groupedMap.values()) {
+          const first = rows[0];
+          const isAggregated = rows.length > 1;
+          const totalViews = isAggregated ? rows.reduce((s, r) => s + r.views, 0) : first.views;
+          const uniqueViewers = isAggregated
+            ? rows.some((r) => r.viewerIdRaw)
+              ? new Set(rows.map((r) => r.viewerIdRaw).filter(Boolean)).size
+              : rows.some((r) => r.uniqueViewers !== null)
+                ? rows.reduce((s, r) => s + (r.uniqueViewers ?? 0), 0)
+                : null
+            : first.uniqueViewers;
+          const sumOpt = (getter: (r: (typeof rows)[number]) => number | null) =>
+            rows.some((r) => getter(r) !== null)
+              ? rows.reduce((s, r) => s + (getter(r) ?? 0), 0)
+              : null;
+          const avgOpt = (getter: (r: (typeof rows)[number]) => number | null) => {
+            const vals = rows.map(getter).filter((v): v is number => v !== null);
+            return vals.length > 0
+              ? Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100) / 100
+              : null;
+          };
+
+          const completedViews = isAggregated ? sumOpt((r) => r.completedViews) : first.completedViews;
+          const nextEpisodeViews = isAggregated ? sumOpt((r) => r.nextEpisodeViews) : first.nextEpisodeViews;
+          const rewatches = isAggregated ? sumOpt((r) => r.rewatches) : first.rewatches;
+          const avgWatch = isAggregated ? avgOpt((r) => r.averageWatchDurationSeconds) : first.averageWatchDurationSeconds;
+          const epDur = isAggregated ? avgOpt((r) => r.episodeDurationSeconds) : first.episodeDurationSeconds;
+          const ret0s = isAggregated ? avgOpt((r) => r.retention0s) : first.retention0s;
+          const ret10s = isAggregated ? avgOpt((r) => r.retention10s) : first.retention10s;
+          const ret25 = isAggregated ? avgOpt((r) => r.retention25) : first.retention25;
+          const ret50 = isAggregated ? avgOpt((r) => r.retention50) : first.retention50;
+          const ret75 = isAggregated ? avgOpt((r) => r.retention75) : first.retention75;
+          const ret100 = isAggregated ? avgOpt((r) => r.retention100) : first.retention100;
+          const paywallViews = isAggregated ? sumOpt((r) => r.paywallViews) : first.paywallViews;
+          const paidConversions = isAggregated ? sumOpt((r) => r.paidConversions) : first.paidConversions;
+          const revenue = isAggregated
+            ? rows.some((r) => r.revenue !== null)
+              ? Math.round(rows.reduce((s, r) => s + (r.revenue ?? 0), 0) * 100) / 100
+              : null
+            : first.revenue;
+
+          const completionRate = calculateCompletionRate(
+            isAggregated ? avgOpt((r) => r.completionRate) : first.completionRate,
+            avgWatch,
+            epDur,
+            ret100,
+            completedViews,
+            totalViews
+          );
+          const continuationRate = calculateContinuationRate(
+            isAggregated ? avgOpt((r) => r.nextEpisodeContinuationRate) : first.nextEpisodeContinuationRate,
+            nextEpisodeViews,
+            totalViews
+          );
+          const rewatchRate = calculateRewatchRate(
+            isAggregated ? avgOpt((r) => r.rewatchRate) : first.rewatchRate,
+            rewatches,
+            totalViews
+          );
+          const postStartCheckpoints = [ret10s, ret25, ret50, ret75, ret100].filter(
+            (v): v is number => v !== null
+          );
+          const avgRetention =
+            postStartCheckpoints.length > 0
+              ? Math.round(
+                  (postStartCheckpoints.reduce((a, b) => a + b, 0) / postStartCheckpoints.length) * 100
+                ) / 100
+              : null;
+
           // Ensure episode exists
           const existingEp = await db
             .select()
@@ -1272,7 +1658,7 @@ export function createApiRouter(): Router {
               and(
                 eq(episodes.workspaceId, req.workspace!.id),
                 eq(episodes.seriesId, seriesId),
-                eq(episodes.episodeNumber, row.episodeNumber)
+                eq(episodes.episodeNumber, first.episodeNumber)
               )
             )
             .limit(1);
@@ -1286,10 +1672,10 @@ export function createApiRouter(): Router {
               .values({
                 workspaceId: req.workspace!.id,
                 seriesId,
-                episodeNumber: row.episodeNumber,
-                title: row.episodeTitle,
-                durationSeconds: Math.round(row.episodeDurationSeconds ?? 120),
-                releaseDate: row.date,
+                episodeNumber: first.episodeNumber,
+                title: first.episodeTitle,
+                durationSeconds: Math.round(epDur ?? 120),
+                releaseDate: first.date,
               })
               .returning();
             episodeId = newEp.id;
@@ -1303,32 +1689,41 @@ export function createApiRouter(): Router {
               seriesId,
               episodeId,
               importId: importRecord.id,
-              date: row.date,
-              views: row.views,
-              uniqueViewers: row.uniqueViewers,
-              averageWatchDurationSeconds: row.averageWatchDurationSeconds,
-              episodeDurationSeconds: row.episodeDurationSeconds,
-              completionRate: row.completionRate,
-              rewatchRate: null,
-              nextEpisodeContinuationRate: row.nextEpisodeContinuationRate,
-              paywallViews: row.paywallViews,
-              paidConversions: row.paidConversions,
-              revenue: row.revenue,
+              date: first.date,
+              views: totalViews,
+              uniqueViewers,
+              completedViews,
+              nextEpisodeViews,
+              rewatches,
+              averageWatchDurationSeconds: avgWatch,
+              episodeDurationSeconds: epDur,
+              completionRate,
+              averageRetentionPercent: avgRetention,
+              rewatchRate,
+              nextEpisodeContinuationRate: continuationRate,
+              paywallViews,
+              paidConversions,
+              revenue,
               isDemoData: false,
             })
             .onConflictDoUpdate({
               target: [episodeAnalytics.episodeId, episodeAnalytics.date],
               set: {
                 importId: importRecord.id,
-                views: row.views,
-                uniqueViewers: row.uniqueViewers,
-                averageWatchDurationSeconds: row.averageWatchDurationSeconds,
-                episodeDurationSeconds: row.episodeDurationSeconds,
-                completionRate: row.completionRate,
-                nextEpisodeContinuationRate: row.nextEpisodeContinuationRate,
-                paywallViews: row.paywallViews,
-                paidConversions: row.paidConversions,
-                revenue: row.revenue,
+                views: totalViews,
+                uniqueViewers,
+                completedViews,
+                nextEpisodeViews,
+                rewatches,
+                averageWatchDurationSeconds: avgWatch,
+                episodeDurationSeconds: epDur,
+                completionRate,
+                averageRetentionPercent: avgRetention,
+                rewatchRate,
+                nextEpisodeContinuationRate: continuationRate,
+                paywallViews,
+                paidConversions,
+                revenue,
                 isDemoData: false,
                 updatedAt: new Date(),
               },
@@ -1338,7 +1733,7 @@ export function createApiRouter(): Router {
           // Replace retention points for this episodeAnalytics row strictly from supplied values
           await db.delete(retentionPoints).where(eq(retentionPoints.episodeAnalyticsId, eaRow.id));
 
-          const dur = row.episodeDurationSeconds ?? 120;
+          const dur = epDur ?? 120;
           const suppliedPoints: Array<{
             label: string;
             pos: number;
@@ -1348,28 +1743,29 @@ export function createApiRouter(): Router {
           }> = [];
 
           const hasAnyRetention =
-            row.retention10s !== null ||
-            row.retention25 !== null ||
-            row.retention50 !== null ||
-            row.retention75 !== null ||
-            row.retention100 !== null;
+            ret0s !== null ||
+            ret10s !== null ||
+            ret25 !== null ||
+            ret50 !== null ||
+            ret75 !== null ||
+            ret100 !== null;
 
           if (hasAnyRetention) {
-            suppliedPoints.push({ label: '0s', pos: 0, ts: 0, val: 100, order: 0 });
-            if (row.retention10s !== null) {
-              suppliedPoints.push({ label: '10s', pos: 8, ts: 10, val: row.retention10s, order: 1 });
+            suppliedPoints.push({ label: '0s', pos: 0, ts: 0, val: ret0s ?? 100, order: 0 });
+            if (ret10s !== null) {
+              suppliedPoints.push({ label: '10s', pos: 8, ts: 10, val: ret10s, order: 1 });
             }
-            if (row.retention25 !== null) {
-              suppliedPoints.push({ label: '25%', pos: 25, ts: Math.round(dur * 0.25), val: row.retention25, order: 2 });
+            if (ret25 !== null) {
+              suppliedPoints.push({ label: '25%', pos: 25, ts: Math.round(dur * 0.25), val: ret25, order: 2 });
             }
-            if (row.retention50 !== null) {
-              suppliedPoints.push({ label: '50%', pos: 50, ts: Math.round(dur * 0.5), val: row.retention50, order: 3 });
+            if (ret50 !== null) {
+              suppliedPoints.push({ label: '50%', pos: 50, ts: Math.round(dur * 0.5), val: ret50, order: 3 });
             }
-            if (row.retention75 !== null) {
-              suppliedPoints.push({ label: '75%', pos: 75, ts: Math.round(dur * 0.75), val: row.retention75, order: 4 });
+            if (ret75 !== null) {
+              suppliedPoints.push({ label: '75%', pos: 75, ts: Math.round(dur * 0.75), val: ret75, order: 4 });
             }
-            if (row.retention100 !== null) {
-              suppliedPoints.push({ label: '100%', pos: 100, ts: dur, val: row.retention100, order: 5 });
+            if (ret100 !== null) {
+              suppliedPoints.push({ label: '100%', pos: 100, ts: dur, val: ret100, order: 5 });
             }
 
             await db.insert(retentionPoints).values(
@@ -1385,6 +1781,7 @@ export function createApiRouter(): Router {
               }))
             );
           }
+          persistedCount += 1;
         }
 
         await recordAuditLog({
@@ -1393,22 +1790,32 @@ export function createApiRouter(): Router {
           action: 'analytics.imported',
           resourceType: 'analytics_import',
           resourceId: importRecord.id,
-          details: { fileName, validRows: report.validRows.length, errorRows: report.errors.length },
+          details: {
+            fileName,
+            datasetLabel,
+            validRows: report.validRows.length,
+            persistedEpisodes: persistedCount,
+            warningRows: report.warningRowNumbers.length,
+            errorRows: report.rejectedRowNumbers.length,
+          },
           ipAddress: req.ip,
         });
 
         await db.insert(notifications).values({
           workspaceId: req.workspace!.id,
           userId: req.authUser!.id,
-          title: `Analytics imported for ${targetSeries.title}`,
-          message: `Imported ${report.validRows.length} validated rows from ${fileName}.`,
+          title: `Uploaded Dataset imported for ${targetSeries.title}`,
+          message: `Imported ${report.validRows.length} validated rows (${report.warningRowNumbers.length} with warnings) from ${fileName}.`,
           category: 'analytics',
         });
 
         return res.status(201).json({
           importId: importRecord.id,
+          datasetLabel,
           importedRows: report.validRows.length,
-          skippedErrorRows: report.errors.length,
+          persistedEpisodes: persistedCount,
+          warningRows: report.warningRowNumbers.length,
+          skippedErrorRows: report.rejectedRowNumbers.length,
           seriesId,
         });
       } catch (error) {
@@ -1422,11 +1829,21 @@ export function createApiRouter(): Router {
     const seriesId = Number(req.params.id);
     if (!Number.isInteger(seriesId)) return res.status(400).json({ error: 'Invalid series ID.' });
     try {
+      const requestedSource = parseDataSourceParam(req.query.dataSource);
+      const importId = req.query.importId && /^\d+$/.test(String(req.query.importId))
+        ? Number(req.query.importId)
+        : undefined;
+      const dataSourceMeta = await resolveWorkspaceDataSource(req.workspace!.id, requestedSource, seriesId);
+
       const summaries = await buildEpisodeMetricSummaries(
         req.workspace!.id,
         req.workspace!.retentionStrongThreshold,
         req.workspace!.retentionWeakThreshold,
-        { seriesId }
+        {
+          seriesId,
+          dataSource: importId ? undefined : dataSourceMeta.activeSource,
+          importId,
+        }
       );
       const intelligence = generateRetentionIntelligence(
         summaries,
@@ -1435,6 +1852,8 @@ export function createApiRouter(): Router {
       );
       return res.json({
         seriesId,
+        dataSourceMeta,
+        metricDefinitions: METRIC_DEFINITIONS,
         thresholds: {
           strong: req.workspace!.retentionStrongThreshold,
           weak: req.workspace!.retentionWeakThreshold,
@@ -1461,7 +1880,7 @@ export function createApiRouter(): Router {
       if (summaries.length === 0) {
         return res.status(404).json({ error: 'No analytics records found for this episode.' });
       }
-      return res.json({ episodeAnalytics: summaries[0] });
+      return res.json({ episodeAnalytics: summaries[0], metricDefinitions: METRIC_DEFINITIONS });
     } catch (error) {
       console.error('Episode analytics error:', error);
       return res.status(500).json({ error: 'Unable to fetch episode analytics.' });
@@ -1490,10 +1909,10 @@ export function createApiRouter(): Router {
 
   router.get('/analytics/sample-csv', (_req, res) => {
     const sample = [
-      'series_id,episode_number,episode_title,date,views,unique_viewers,average_watch_duration_seconds,episode_duration_seconds,completion_rate,retention_10_seconds,retention_25_percent,retention_50_percent,retention_75_percent,retention_100_percent,next_episode_continuation_rate,paywall_views,paid_conversions,revenue',
-      'S1,1,Pilot Opening,2026-11-01,85000,76200,96,120,74.2,93.8,87.4,81.5,77.6,74.2,82.0,,,',
-      'S1,2,The Hidden Key,2026-11-02,71400,64100,82,122,61.5,89.2,78.5,69.4,64.8,61.5,71.8,31200,2652,5277.48',
-      'S1,3,Broken Signal,2026-11-03,63200,57800,64,125,44.8,88.1,76.0,56.2,49.1,44.8,56.4,28400,1363,2712.37',
+      'series_id,series_name,episode_id,episode_number,episode_name,date,total_views,unique_viewers,video_duration_seconds,watch_duration_seconds,retention_0_seconds,retention_10_seconds,retention_25_percent,retention_50_percent,retention_75_percent,retention_100_percent,completed_views,next_episode_views,rewatches,paywall_views,paid_conversions,revenue',
+      'S1,Harbor Secrets,EP01,1,Pilot Opening,2026-11-01,85000,76200,120,96,100,93.8,87.4,81.5,77.6,74.2,63070,69700,6120,,,',
+      'S1,Harbor Secrets,EP02,2,The Hidden Key,2026-11-02,71400,64100,122,82,100,89.2,78.5,69.4,64.8,61.5,43911,51265,3855,31200,2652,5277.48',
+      'S1,Harbor Secrets,EP03,3,Broken Signal,2026-11-03,63200,57800,125,64,100,88.1,76.0,56.2,49.1,44.8,28314,35645,1896,28400,1363,2712.37',
     ].join('\n');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="storypulse_sample_analytics.csv"');
@@ -1505,38 +1924,45 @@ export function createApiRouter(): Router {
       const seriesId = req.query.seriesId && /^\d+$/.test(String(req.query.seriesId))
         ? Number(req.query.seriesId)
         : undefined;
+      const requestedSource = parseDataSourceParam(req.query.dataSource);
+      const dataSourceMeta = await resolveWorkspaceDataSource(req.workspace!.id, requestedSource, seriesId);
+
       const summaries = await buildEpisodeMetricSummaries(
         req.workspace!.id,
         req.workspace!.retentionStrongThreshold,
         req.workspace!.retentionWeakThreshold,
-        { seriesId }
+        { seriesId, dataSource: dataSourceMeta.activeSource }
       );
       const header =
-        'series_title,episode_number,episode_title,date,views,unique_viewers,avg_watch_seconds,duration_seconds,completion_rate,retention_10s,retention_25,retention_50,retention_75,retention_100,next_episode_continuation_rate,paywall_views,paid_conversions,paywall_conversion_rate,revenue,data_source';
+        'series_title,episode_number,episode_title,date,total_views,unique_viewers,completed_views,avg_watch_seconds,duration_seconds,completion_rate,average_retention_percent,retention_10s,retention_25,retention_50,retention_75,retention_100,next_episode_views,next_episode_continuation_rate,rewatches,rewatch_rate,paywall_views,paid_conversions,paywall_conversion_rate,revenue,data_source';
       const rows = summaries.map((s) => {
         const pt = (lbl: string) => s.retentionPoints.find((p) => p.label === lbl)?.retentionPercent ?? '';
-        const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
         return [
-          esc(s.seriesTitle),
+          escapeCsvCell(s.seriesTitle),
           s.episodeNumber,
-          esc(s.episodeTitle),
+          escapeCsvCell(s.episodeTitle),
           s.date,
           s.views,
           s.uniqueViewers ?? '',
+          s.completedViews ?? '',
           s.averageWatchDurationSeconds ?? '',
           s.episodeDurationSeconds ?? '',
           s.completionRate ?? '',
+          s.averageRetentionPercent ?? '',
           pt('10s'),
           pt('25%'),
           pt('50%'),
           pt('75%'),
           pt('100%'),
+          s.nextEpisodeViews ?? '',
           s.nextEpisodeContinuationRate ?? '',
+          s.rewatches ?? '',
+          s.rewatchRate ?? '',
           s.paywallViews ?? '',
           s.paidConversions ?? '',
           s.paywallConversionRate ?? '',
           s.revenue ?? '',
-          s.isDemoData ? 'Simulated Demo Data' : 'Imported Studio Data',
+          escapeCsvCell(s.isDemoData ? 'Simulated Demo Data' : 'Uploaded Dataset'),
         ].join(',');
       });
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1549,8 +1975,74 @@ export function createApiRouter(): Router {
   });
 
   // ==========================================================================
-  // STORY AI — SCRIPT UPLOAD & GEMINI ANALYSIS
+  // STORY AI — MULTI-VERSION SCRIPT REPOSITORY, 8-DIMENSION ANALYSIS & COMPARE
   // ==========================================================================
+  router.get(
+    '/scripts/:episodeId/versions',
+    requireAuth,
+    requireWorkspace(ALL_ROLES),
+    async (req: AuthedRequest, res) => {
+      const episodeId = Number(req.params.episodeId);
+      if (!Number.isInteger(episodeId) || episodeId <= 0) {
+        return res.status(400).json({ error: 'Invalid episodeId.' });
+      }
+      try {
+        const versionRows = await db
+          .select()
+          .from(scripts)
+          .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)))
+          .orderBy(desc(scripts.versionNumber), desc(scripts.createdAt));
+
+        const analyses = await db
+          .select()
+          .from(aiScriptAnalyses)
+          .where(
+            and(
+              eq(aiScriptAnalyses.episodeId, episodeId),
+              eq(aiScriptAnalyses.workspaceId, req.workspace!.id)
+            )
+          )
+          .orderBy(desc(aiScriptAnalyses.createdAt));
+
+        const latestByScriptId = new Map<number, typeof analyses[number]>();
+        for (const a of analyses) {
+          if (a.scriptId && !latestByScriptId.has(a.scriptId)) {
+            latestByScriptId.set(a.scriptId, a);
+          }
+        }
+
+        const versions = versionRows.map((v) => {
+          const latestAnalysis = latestByScriptId.get(v.id) ?? null;
+          return {
+            ...v,
+            latestAnalysisId: latestAnalysis?.id ?? null,
+            overallScore: latestAnalysis
+              ? (latestAnalysis.overallScore ??
+                computeOverallEditorialScore({
+                  openingHook: latestAnalysis.openingHook as ScoreDimension | null,
+                  conflict: latestAnalysis.conflict as ScoreDimension | null,
+                  emotionalEngagement: latestAnalysis.emotionalEngagement as ScoreDimension | null,
+                  pacing: latestAnalysis.pacing as ScoreDimension | null,
+                  characterDevelopment: latestAnalysis.characterDevelopment as ScoreDimension | null,
+                  dialogueQuality: latestAnalysis.dialogueQuality as ScoreDimension | null,
+                  cliffhanger: latestAnalysis.cliffhanger as ScoreDimension | null,
+                }))
+              : null,
+            analyzedAt: latestAnalysis?.createdAt ?? null,
+          };
+        });
+
+        return res.json({
+          versions,
+          rubric: STORY_AI_SCORING_RUBRIC,
+        });
+      } catch (error) {
+        console.error('List script versions error:', error);
+        return res.status(500).json({ error: 'Unable to list script versions.' });
+      }
+    }
+  );
+
   router.post(
     '/scripts/upload',
     requireAuth,
@@ -1574,7 +2066,7 @@ export function createApiRouter(): Router {
         let fileType: 'txt' | 'pdf' | 'docx' = 'txt';
         let fileSizeBytes = 0;
         let extractedText = '';
-        let wordCount = 0;
+        let validation = validateScriptText('');
 
         if (req.file) {
           fileName = req.file.originalname;
@@ -1582,18 +2074,57 @@ export function createApiRouter(): Router {
           const parsed = await extractScriptTextFromBuffer(req.file.buffer, req.file.originalname);
           fileType = parsed.fileType;
           extractedText = parsed.text;
-          wordCount = parsed.wordCount;
+          validation = parsed.validation;
         } else if (typeof req.body?.scriptText === 'string' && req.body.scriptText.trim().length >= 20) {
-          fileName = typeof req.body?.fileName === 'string' && req.body.fileName.trim()
-            ? req.body.fileName.trim()
-            : `episode_${ep.episodeNumber}_script.txt`;
-          extractedText = req.body.scriptText.trim();
+          fileName =
+            typeof req.body?.fileName === 'string' && req.body.fileName.trim()
+              ? req.body.fileName.trim()
+              : `episode_${ep.episodeNumber}_script.txt`;
+          extractedText = req.body.scriptText.replace(/\r\n/g, '\n').replace(/\u0000/g, '').trim();
           fileSizeBytes = Buffer.byteLength(extractedText, 'utf8');
-          wordCount = extractedText.split(/\s+/).filter(Boolean).length;
+          validation = validateScriptText(extractedText);
         } else {
           return res.status(400).json({
-            error: 'Upload a TXT, PDF, or DOCX screenplay file or paste at least 20 characters of script text.',
+            error:
+              'Upload a TXT, PDF, or DOCX screenplay file or paste at least 20 characters of script text.',
           });
+        }
+
+        const existingVersions = await db
+          .select({ id: scripts.id, versionNumber: scripts.versionNumber })
+          .from(scripts)
+          .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)))
+          .orderBy(desc(scripts.versionNumber));
+
+        const nextVersionNumber =
+          existingVersions.length > 0 ? existingVersions[0].versionNumber + 1 : 1;
+
+        const rawTitle =
+          typeof req.body?.scriptTitle === 'string' ? req.body.scriptTitle.trim() : '';
+        const scriptTitle =
+          rawTitle.slice(0, 140) ||
+          `${ep.title} — Draft ${nextVersionNumber}`;
+
+        const rawLabel =
+          typeof req.body?.versionLabel === 'string' ? req.body.versionLabel.trim() : '';
+        const versionLabel =
+          rawLabel.slice(0, 100) ||
+          (nextVersionNumber === 1
+            ? 'v1 — Original Draft'
+            : `v${nextVersionNumber} — Revised Draft`);
+
+        const parsedDuration = Number(req.body?.estimatedDurationSeconds);
+        const estimatedDurationSeconds =
+          Number.isFinite(parsedDuration) && parsedDuration >= 10 && parsedDuration <= 7200
+            ? Math.round(parsedDuration)
+            : validation.estimatedDurationSeconds;
+
+        // Mark older versions inactive before saving new active version
+        if (existingVersions.length > 0) {
+          await db
+            .update(scripts)
+            .set({ isActive: false, updatedAt: new Date() })
+            .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)));
         }
 
         const [saved] = await db
@@ -1601,11 +2132,18 @@ export function createApiRouter(): Router {
           .values({
             workspaceId: req.workspace!.id,
             episodeId,
+            scriptTitle,
+            versionNumber: nextVersionNumber,
+            versionLabel,
+            estimatedDurationSeconds,
             fileName,
             fileType,
             fileSizeBytes,
             extractedText,
-            wordCount,
+            wordCount: validation.wordCount,
+            validationStatus: validation.status,
+            validationNotes: validation.notes,
+            isActive: true,
             uploadedByUserId: req.authUser!.id,
           })
           .returning();
@@ -1616,14 +2154,92 @@ export function createApiRouter(): Router {
           action: 'script.uploaded',
           resourceType: 'script',
           resourceId: saved.id,
-          details: { episodeId, fileName, fileType, wordCount },
+          details: {
+            episodeId,
+            versionNumber: nextVersionNumber,
+            versionLabel,
+            fileName,
+            fileType,
+            wordCount: validation.wordCount,
+            validationStatus: validation.status,
+          },
           ipAddress: req.ip,
         });
 
-        return res.status(201).json({ script: saved });
+        return res.status(201).json({ script: saved, validation });
       } catch (error: any) {
         console.error('Script upload error:', error);
         return res.status(400).json({ error: error?.message || 'Unable to process script upload.' });
+      }
+    }
+  );
+
+  router.delete(
+    '/scripts/:scriptId',
+    requireAuth,
+    requireWorkspace(WRITER_ROLES),
+    async (req: AuthedRequest, res) => {
+      const scriptId = Number(req.params.scriptId);
+      if (!Number.isInteger(scriptId) || scriptId <= 0) {
+        return res.status(400).json({ error: 'Invalid scriptId.' });
+      }
+      try {
+        const [target] = await db
+          .select()
+          .from(scripts)
+          .where(and(eq(scripts.id, scriptId), eq(scripts.workspaceId, req.workspace!.id)))
+          .limit(1);
+        if (!target) {
+          return res.status(404).json({ error: 'Script version not found in this workspace.' });
+        }
+
+        // Remove analyses tied specifically to this script version, then delete the script
+        await db
+          .delete(aiScriptAnalyses)
+          .where(
+            and(
+              eq(aiScriptAnalyses.scriptId, scriptId),
+              eq(aiScriptAnalyses.workspaceId, req.workspace!.id)
+            )
+          );
+        await db
+          .delete(scripts)
+          .where(and(eq(scripts.id, scriptId), eq(scripts.workspaceId, req.workspace!.id)));
+
+        // Promote newest remaining version to active if needed
+        const [latestRemaining] = await db
+          .select()
+          .from(scripts)
+          .where(
+            and(eq(scripts.episodeId, target.episodeId), eq(scripts.workspaceId, req.workspace!.id))
+          )
+          .orderBy(desc(scripts.versionNumber), desc(scripts.createdAt))
+          .limit(1);
+        if (latestRemaining) {
+          await db
+            .update(scripts)
+            .set({ isActive: true, updatedAt: new Date() })
+            .where(eq(scripts.id, latestRemaining.id));
+        }
+
+        await recordAuditLog({
+          workspaceId: req.workspace!.id,
+          userId: req.authUser!.id,
+          action: 'script.deleted',
+          resourceType: 'script',
+          resourceId: scriptId,
+          details: {
+            episodeId: target.episodeId,
+            versionNumber: target.versionNumber,
+            fileName: target.fileName,
+          },
+          ipAddress: req.ip,
+        });
+
+        return res.json({ deleted: true, scriptId });
+      } catch (error) {
+        console.error('Delete script version error:', error);
+        return res.status(500).json({ error: 'Unable to delete script version.' });
       }
     }
   );
@@ -1649,47 +2265,101 @@ export function createApiRouter(): Router {
 
         const [sr] = await db.select().from(series).where(eq(series.id, ep.seriesId)).limit(1);
 
-        let scriptText = typeof req.body?.scriptText === 'string' ? req.body.scriptText.trim() : '';
-        let scriptId: number | null = null;
+        const requestedScriptId = Number(req.body?.scriptId);
+        const inlineText =
+          typeof req.body?.scriptText === 'string'
+            ? req.body.scriptText.replace(/\r\n/g, '\n').replace(/\u0000/g, '').trim()
+            : '';
 
-        if (!scriptText) {
+        let targetScript: typeof scripts.$inferSelect | null = null;
+
+        if (inlineText.length >= 20) {
+          const existingVersions = await db
+            .select({ versionNumber: scripts.versionNumber })
+            .from(scripts)
+            .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)))
+            .orderBy(desc(scripts.versionNumber));
+          const nextVersion = existingVersions.length > 0 ? existingVersions[0].versionNumber + 1 : 1;
+          const validation = validateScriptText(inlineText);
+
+          const rawTitle =
+            typeof req.body?.scriptTitle === 'string' ? req.body.scriptTitle.trim() : '';
+          const rawLabel =
+            typeof req.body?.versionLabel === 'string' ? req.body.versionLabel.trim() : '';
+          const parsedDuration = Number(req.body?.estimatedDurationSeconds);
+
+          await db
+            .update(scripts)
+            .set({ isActive: false, updatedAt: new Date() })
+            .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)));
+
+          const [savedScript] = await db
+            .insert(scripts)
+            .values({
+              workspaceId: req.workspace!.id,
+              episodeId,
+              scriptTitle: rawTitle.slice(0, 140) || `${ep.title} — Draft ${nextVersion}`,
+              versionNumber: nextVersion,
+              versionLabel:
+                rawLabel.slice(0, 100) ||
+                (nextVersion === 1 ? 'v1 — Original Draft' : `v${nextVersion} — Revised Draft`),
+              estimatedDurationSeconds:
+                Number.isFinite(parsedDuration) && parsedDuration >= 10 && parsedDuration <= 7200
+                  ? Math.round(parsedDuration)
+                  : validation.estimatedDurationSeconds,
+              fileName: `episode_${ep.episodeNumber}_v${nextVersion}.txt`,
+              fileType: 'txt',
+              fileSizeBytes: Buffer.byteLength(inlineText, 'utf8'),
+              extractedText: inlineText,
+              wordCount: validation.wordCount,
+              validationStatus: validation.status,
+              validationNotes: validation.notes,
+              isActive: true,
+              uploadedByUserId: req.authUser!.id,
+            })
+            .returning();
+          targetScript = savedScript;
+        } else if (Number.isInteger(requestedScriptId) && requestedScriptId > 0) {
+          const [foundScript] = await db
+            .select()
+            .from(scripts)
+            .where(
+              and(
+                eq(scripts.id, requestedScriptId),
+                eq(scripts.episodeId, episodeId),
+                eq(scripts.workspaceId, req.workspace!.id)
+              )
+            )
+            .limit(1);
+          if (!foundScript) {
+            return res.status(404).json({ error: 'Requested script version not found.' });
+          }
+          targetScript = foundScript;
+        } else {
           const [latestScript] = await db
             .select()
             .from(scripts)
             .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)))
-            .orderBy(desc(scripts.createdAt))
+            .orderBy(desc(scripts.versionNumber), desc(scripts.createdAt))
             .limit(1);
           if (!latestScript) {
             return res.status(400).json({
               error: 'No script uploaded for this episode yet. Upload a TXT, PDF, or DOCX screenplay first.',
             });
           }
-          scriptText = latestScript.extractedText;
-          scriptId = latestScript.id;
-        } else {
-          const [savedScript] = await db
-            .insert(scripts)
-            .values({
-              workspaceId: req.workspace!.id,
-              episodeId,
-              fileName: `episode_${ep.episodeNumber}_inline.txt`,
-              fileType: 'txt',
-              fileSizeBytes: Buffer.byteLength(scriptText, 'utf8'),
-              extractedText: scriptText,
-              wordCount: scriptText.split(/\s+/).filter(Boolean).length,
-              uploadedByUserId: req.authUser!.id,
-            })
-            .returning();
-          scriptId = savedScript.id;
+          targetScript = latestScript;
         }
 
-        const { model, analysis } = await analyzeScriptWithGemini({
+        const { model, analysis, overallScore } = await analyzeScriptWithGemini({
           seriesTitle: sr?.title || 'Untitled Series',
           genre: sr?.genre || 'Microdrama',
           language: sr?.language || 'English',
           episodeNumber: ep.episodeNumber,
           episodeTitle: ep.title,
-          scriptText,
+          scriptTitle: targetScript.scriptTitle,
+          versionLabel: targetScript.versionLabel,
+          estimatedDurationSeconds: targetScript.estimatedDurationSeconds,
+          scriptText: targetScript.extractedText,
         });
 
         const [stored] = await db
@@ -1697,18 +2367,24 @@ export function createApiRouter(): Router {
           .values({
             workspaceId: req.workspace!.id,
             episodeId,
-            scriptId,
+            scriptId: targetScript.id,
+            scriptVersionNumber: targetScript.versionNumber,
             modelName: model,
+            rubricVersion: STORY_AI_SCORING_RUBRIC.version,
+            overallScore,
             episodeSummary: analysis.episode_summary,
             openingHook: analysis.opening_hook,
             conflict: analysis.conflict,
             emotionalEngagement: analysis.emotional_engagement,
             pacing: analysis.pacing,
+            characterDevelopment: analysis.character_development,
+            dialogueQuality: analysis.dialogue_quality,
             cliffhanger: analysis.cliffhanger,
             episodeStructure: analysis.episode_structure,
             strengths: analysis.strengths,
             weaknesses: analysis.weaknesses,
             suggestedExperiments: analysis.suggested_experiments,
+            isDemoData: false,
             createdByUserId: req.authUser!.id,
           })
           .returning();
@@ -1732,14 +2408,21 @@ export function createApiRouter(): Router {
           action: 'ai.script_analyzed',
           resourceType: 'ai_script_analysis',
           resourceId: stored.id,
-          details: { episodeId, model },
+          details: {
+            episodeId,
+            scriptId: targetScript.id,
+            versionNumber: targetScript.versionNumber,
+            overallScore,
+            model,
+          },
           ipAddress: req.ip,
         });
 
         return res.status(201).json({
           analysis: stored,
-          editorialDisclaimer:
-            'All scores are AI-generated editorial assessments based on the supplied script text, not objective audience measurements.',
+          script: targetScript,
+          rubric: STORY_AI_SCORING_RUBRIC,
+          editorialDisclaimer: STORY_AI_SCORING_RUBRIC.disclaimer,
         });
       } catch (error: any) {
         console.error('Gemini script analysis error:', error);
@@ -1752,36 +2435,245 @@ export function createApiRouter(): Router {
 
   router.get('/ai/analysis/:episodeId', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
     const episodeId = Number(req.params.episodeId);
-    if (!Number.isInteger(episodeId)) return res.status(400).json({ error: 'Invalid episodeId.' });
+    const requestedScriptId = Number(req.query.scriptId);
+    if (!Number.isInteger(episodeId) || episodeId <= 0) {
+      return res.status(400).json({ error: 'Invalid episodeId.' });
+    }
     try {
-      const [latestAnalysis] = await db
-        .select()
-        .from(aiScriptAnalyses)
-        .where(and(eq(aiScriptAnalyses.episodeId, episodeId), eq(aiScriptAnalyses.workspaceId, req.workspace!.id)))
-        .orderBy(desc(aiScriptAnalyses.createdAt))
-        .limit(1);
-
-      const [latestScript] = await db
+      const versionRows = await db
         .select()
         .from(scripts)
         .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)))
-        .orderBy(desc(scripts.createdAt))
+        .orderBy(desc(scripts.versionNumber), desc(scripts.createdAt));
+
+      const allAnalyses = await db
+        .select()
+        .from(aiScriptAnalyses)
+        .where(and(eq(aiScriptAnalyses.episodeId, episodeId), eq(aiScriptAnalyses.workspaceId, req.workspace!.id)))
+        .orderBy(desc(aiScriptAnalyses.createdAt));
+
+      const latestByScriptId = new Map<number, typeof allAnalyses[number]>();
+      for (const a of allAnalyses) {
+        if (a.scriptId && !latestByScriptId.has(a.scriptId)) {
+          latestByScriptId.set(a.scriptId, a);
+        }
+      }
+
+      const selectedScript =
+        (Number.isInteger(requestedScriptId) && requestedScriptId > 0
+          ? versionRows.find((v) => v.id === requestedScriptId)
+          : null) ??
+        versionRows[0] ??
+        null;
+
+      const selectedAnalysis = selectedScript
+        ? (latestByScriptId.get(selectedScript.id) ??
+            (versionRows.length === 1 ? allAnalyses[0] ?? null : null))
+        : (allAnalyses[0] ?? null);
+
+      const versions = versionRows.map((v) => {
+        const a = latestByScriptId.get(v.id) ?? null;
+        return {
+          ...v,
+          latestAnalysisId: a?.id ?? null,
+          overallScore: a
+            ? (a.overallScore ??
+              computeOverallEditorialScore({
+                openingHook: a.openingHook as ScoreDimension | null,
+                conflict: a.conflict as ScoreDimension | null,
+                emotionalEngagement: a.emotionalEngagement as ScoreDimension | null,
+                pacing: a.pacing as ScoreDimension | null,
+                characterDevelopment: a.characterDevelopment as ScoreDimension | null,
+                dialogueQuality: a.dialogueQuality as ScoreDimension | null,
+                cliffhanger: a.cliffhanger as ScoreDimension | null,
+              }))
+            : null,
+          analyzedAt: a?.createdAt ?? null,
+        };
+      });
+
+      const [epRow] = await db
+        .select()
+        .from(episodes)
+        .where(and(eq(episodes.id, episodeId), eq(episodes.workspaceId, req.workspace!.id)))
         .limit(1);
 
-      const insightsList = await db
-        .select()
+      const requestedSource = parseDataSourceParam(req.query.dataSource);
+      const importId =
+        req.query.importId && /^\d+$/.test(String(req.query.importId))
+          ? Number(req.query.importId)
+          : undefined;
+      const dataSourceMeta = await resolveWorkspaceDataSource(
+        req.workspace!.id,
+        requestedSource,
+        epRow?.seriesId
+      );
+
+      const epSummaries = epRow
+        ? await buildEpisodeMetricSummaries(
+            req.workspace!.id,
+            req.workspace!.retentionStrongThreshold,
+            req.workspace!.retentionWeakThreshold,
+            {
+              seriesId: epRow.seriesId,
+              dataSource: dataSourceMeta.activeSource,
+              importId,
+            }
+          )
+        : [];
+      const episodeMetrics = epSummaries.find((m) => m.episodeId === episodeId) ?? null;
+
+      const correlationReadiness = assessCorrelationReadiness({
+        episode: episodeMetrics,
+        hasScript: Boolean(selectedScript),
+        hasScriptAnalysis: Boolean(selectedAnalysis),
+        dataSourceLabel: dataSourceMeta.sourceLabel,
+        isDemoData: dataSourceMeta.activeSource === 'demo',
+        seriesEpisodeCount: epSummaries.length,
+      });
+
+      const insightConds = [
+        eq(aiInsights.episodeId, episodeId),
+        eq(aiInsights.workspaceId, req.workspace!.id),
+      ];
+      if (dataSourceMeta.activeSource === 'uploaded') {
+        insightConds.push(eq(aiInsights.dataSource, 'uploaded'));
+      } else if (dataSourceMeta.activeSource === 'demo') {
+        insightConds.push(eq(aiInsights.dataSource, 'demo'));
+      }
+
+      const insightRows = await db
+        .select({
+          insight: aiInsights,
+          scriptVersionLabel: scripts.versionLabel,
+          scriptTitle: scripts.scriptTitle,
+        })
         .from(aiInsights)
-        .where(and(eq(aiInsights.episodeId, episodeId), eq(aiInsights.workspaceId, req.workspace!.id)))
+        .leftJoin(scripts, eq(aiInsights.scriptId, scripts.id))
+        .where(and(...insightConds))
         .orderBy(desc(aiInsights.createdAt));
 
+      const combinedInsights = insightRows.map((r) => ({
+        ...r.insight,
+        confidenceLevel: normalizeConfidenceLevel(r.insight.confidenceLevel),
+        scriptVersionLabel: r.scriptVersionLabel,
+        scriptTitle: r.scriptTitle,
+        alternativeExplanations: Array.isArray(r.insight.alternativeExplanations)
+          ? r.insight.alternativeExplanations
+          : [],
+        dataLimitations: Array.isArray(r.insight.dataLimitations) ? r.insight.dataLimitations : [],
+      }));
+
       return res.json({
-        script: latestScript ?? null,
-        analysis: latestAnalysis ?? null,
-        combinedInsights: insightsList,
+        script: selectedScript,
+        versions,
+        analysis: selectedAnalysis,
+        analysisHistory: allAnalyses.slice(0, 12),
+        episodeMetrics,
+        dataSourceMeta,
+        correlationReadiness,
+        combinedInsights,
+        confidenceTaxonomy: CORRELATION_CONFIDENCE_TAXONOMY,
+        rubric: STORY_AI_SCORING_RUBRIC,
       });
     } catch (error) {
       console.error('Get AI analysis error:', error);
       return res.status(500).json({ error: 'Unable to fetch script analysis.' });
+    }
+  });
+
+  router.get('/ai/compare', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
+    const episodeId = Number(req.query.episodeId);
+    const baseScriptId = Number(req.query.baseScriptId);
+    const compareScriptId = Number(req.query.compareScriptId);
+
+    if (
+      !Number.isInteger(episodeId) ||
+      !Number.isInteger(baseScriptId) ||
+      !Number.isInteger(compareScriptId) ||
+      episodeId <= 0 ||
+      baseScriptId <= 0 ||
+      compareScriptId <= 0
+    ) {
+      return res.status(400).json({
+        error: 'Valid episodeId, baseScriptId, and compareScriptId query parameters are required.',
+      });
+    }
+
+    try {
+      const pairScripts = await db
+        .select()
+        .from(scripts)
+        .where(
+          and(
+            eq(scripts.workspaceId, req.workspace!.id),
+            eq(scripts.episodeId, episodeId),
+            inArray(scripts.id, [baseScriptId, compareScriptId])
+          )
+        );
+
+      const baseScript = pairScripts.find((s) => s.id === baseScriptId) ?? null;
+      const compareScript = pairScripts.find((s) => s.id === compareScriptId) ?? null;
+      if (!baseScript || !compareScript) {
+        return res.status(404).json({ error: 'One or both script versions were not found for this episode.' });
+      }
+
+      const analyses = await db
+        .select()
+        .from(aiScriptAnalyses)
+        .where(
+          and(
+            eq(aiScriptAnalyses.workspaceId, req.workspace!.id),
+            eq(aiScriptAnalyses.episodeId, episodeId),
+            inArray(aiScriptAnalyses.scriptId, [baseScriptId, compareScriptId])
+          )
+        )
+        .orderBy(desc(aiScriptAnalyses.createdAt));
+
+      const baseAnalysisRow = analyses.find((a) => a.scriptId === baseScriptId) ?? null;
+      const compareAnalysisRow = analyses.find((a) => a.scriptId === compareScriptId) ?? null;
+
+      const toComparable = (row: typeof baseAnalysisRow): StoredAnalysisLike | null =>
+        row
+          ? {
+              id: row.id,
+              scriptId: row.scriptId,
+              scriptVersionNumber: row.scriptVersionNumber,
+              overallScore: row.overallScore,
+              episodeSummary: row.episodeSummary,
+              openingHook: row.openingHook as ScoreDimension | null,
+              conflict: row.conflict as ScoreDimension | null,
+              emotionalEngagement: row.emotionalEngagement as ScoreDimension | null,
+              pacing: row.pacing as ScoreDimension | null,
+              characterDevelopment: row.characterDevelopment as ScoreDimension | null,
+              dialogueQuality: row.dialogueQuality as ScoreDimension | null,
+              cliffhanger: row.cliffhanger as ScoreDimension | null,
+              createdAt: row.createdAt,
+            }
+          : null;
+
+      const comparison = compareScriptAnalyses(
+        toComparable(baseAnalysisRow),
+        toComparable(compareAnalysisRow)
+      );
+
+      return res.json({
+        baseScript,
+        compareScript,
+        baseAnalysis: baseAnalysisRow,
+        compareAnalysis: compareAnalysisRow,
+        wordCountDelta: compareScript.wordCount - baseScript.wordCount,
+        durationDeltaSeconds:
+          compareScript.estimatedDurationSeconds !== null &&
+          baseScript.estimatedDurationSeconds !== null
+            ? compareScript.estimatedDurationSeconds - baseScript.estimatedDurationSeconds
+            : null,
+        comparison,
+        rubric: STORY_AI_SCORING_RUBRIC,
+      });
+    } catch (error) {
+      console.error('Compare script versions error:', error);
+      return res.status(500).json({ error: 'Unable to compare script versions.' });
     }
   });
 
@@ -1793,79 +2685,211 @@ export function createApiRouter(): Router {
     async (req: AuthedRequest, res) => {
       try {
         const episodeId = Number(req.body?.episodeId);
+        const requestedScriptId = Number(req.body?.scriptId);
+        const requestedSource = parseDataSourceParam(req.body?.dataSource);
+        const requestedImportId = Number(req.body?.importId);
+        const importId =
+          Number.isInteger(requestedImportId) && requestedImportId > 0
+            ? requestedImportId
+            : undefined;
+
         if (!Number.isInteger(episodeId) || episodeId <= 0) {
           return res.status(400).json({ error: 'Valid episodeId is required.' });
         }
 
-        const summaries = await buildEpisodeMetricSummaries(
+        const [epRow] = await db
+          .select()
+          .from(episodes)
+          .where(and(eq(episodes.id, episodeId), eq(episodes.workspaceId, req.workspace!.id)))
+          .limit(1);
+        if (!epRow) {
+          return res.status(404).json({ error: 'Episode not found in this workspace.' });
+        }
+
+        const dataSourceMeta = await resolveWorkspaceDataSource(
+          req.workspace!.id,
+          requestedSource,
+          epRow.seriesId
+        );
+
+        const seriesSummaries = await buildEpisodeMetricSummaries(
           req.workspace!.id,
           req.workspace!.retentionStrongThreshold,
           req.workspace!.retentionWeakThreshold,
-          { episodeIds: [episodeId] }
+          {
+            seriesId: epRow.seriesId,
+            dataSource: dataSourceMeta.activeSource,
+            importId,
+          }
         );
-        if (summaries.length === 0) {
-          return res.status(400).json({
-            error: 'No audience analytics exist for this episode yet. Import analytics CSV first.',
-          });
+
+        const episodeMetrics = seriesSummaries.find((s) => s.episodeId === episodeId) ?? null;
+
+        // Resolve requested (or active latest) script version
+        const scriptRows = await db
+          .select()
+          .from(scripts)
+          .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, req.workspace!.id)))
+          .orderBy(desc(scripts.versionNumber), desc(scripts.createdAt));
+
+        const targetScript =
+          (Number.isInteger(requestedScriptId) && requestedScriptId > 0
+            ? scriptRows.find((s) => s.id === requestedScriptId)
+            : scriptRows[0]) ?? null;
+
+        const analysisFilters = [
+          eq(aiScriptAnalyses.episodeId, episodeId),
+          eq(aiScriptAnalyses.workspaceId, req.workspace!.id),
+        ];
+        if (targetScript) {
+          analysisFilters.push(eq(aiScriptAnalyses.scriptId, targetScript.id));
         }
 
-        const [latestAnalysis] = await db
+        let [latestAnalysis] = await db
           .select()
           .from(aiScriptAnalyses)
-          .where(and(eq(aiScriptAnalyses.episodeId, episodeId), eq(aiScriptAnalyses.workspaceId, req.workspace!.id)))
+          .where(and(...analysisFilters))
           .orderBy(desc(aiScriptAnalyses.createdAt))
           .limit(1);
-        if (!latestAnalysis) {
+
+        // Fallback if legacy analysis row had null scriptId and only 1 script version exists
+        if (!latestAnalysis && scriptRows.length <= 1) {
+          const [fallback] = await db
+            .select()
+            .from(aiScriptAnalyses)
+            .where(
+              and(
+                eq(aiScriptAnalyses.episodeId, episodeId),
+                eq(aiScriptAnalyses.workspaceId, req.workspace!.id)
+              )
+            )
+            .orderBy(desc(aiScriptAnalyses.createdAt))
+            .limit(1);
+          latestAnalysis = fallback;
+        }
+
+        const readiness = assessCorrelationReadiness({
+          episode: episodeMetrics,
+          hasScript: Boolean(targetScript),
+          hasScriptAnalysis: Boolean(latestAnalysis),
+          dataSourceLabel: dataSourceMeta.sourceLabel,
+          isDemoData: dataSourceMeta.activeSource === 'demo',
+          seriesEpisodeCount: seriesSummaries.length,
+        });
+
+        if (!readiness.canCorrelate || !episodeMetrics || !latestAnalysis) {
           return res.status(400).json({
-            error: 'Run Story AI script analysis on this episode before generating combined insights.',
+            error: readiness.missingRequirements[0] || 'Required script analysis or analytics data is missing.',
+            missingRequirements: readiness.missingRequirements,
+            readiness,
           });
         }
 
-        const scriptAnalysis: ScriptAnalysisResult = {
-          episode_summary: latestAnalysis.episodeSummary,
-          opening_hook: latestAnalysis.openingHook as ScriptAnalysisResult['opening_hook'],
-          conflict: latestAnalysis.conflict as ScriptAnalysisResult['conflict'],
-          emotional_engagement: latestAnalysis.emotionalEngagement as ScriptAnalysisResult['emotional_engagement'],
-          pacing: latestAnalysis.pacing as ScriptAnalysisResult['pacing'],
-          cliffhanger: latestAnalysis.cliffhanger as ScriptAnalysisResult['cliffhanger'],
-          episode_structure: latestAnalysis.episodeStructure as ScriptAnalysisResult['episode_structure'],
-          strengths: latestAnalysis.strengths as string[],
-          weaknesses: latestAnalysis.weaknesses as string[],
-          suggested_experiments: latestAnalysis.suggestedExperiments as string[],
-        };
+        const seriesIntel = generateRetentionIntelligence(
+          seriesSummaries,
+          req.workspace!.retentionStrongThreshold,
+          req.workspace!.retentionWeakThreshold
+        );
+
+        const resolvedDataSource: 'uploaded' | 'demo' = episodeMetrics.isDemoData
+          ? 'demo'
+          : 'uploaded';
+        const resolvedDatasetLabel =
+          episodeMetrics.datasetLabel ||
+          (resolvedDataSource === 'demo' ? 'Simulated Demo Data' : 'Uploaded Dataset');
+        const scriptVersionLabel = targetScript
+          ? `v${targetScript.versionNumber} — ${targetScript.versionLabel}`
+          : `v${latestAnalysis.scriptVersionNumber ?? 1}`;
 
         const generated = await generateCombinedIntelligenceWithGemini({
-          seriesTitle: summaries[0].seriesTitle || 'Series',
-          episode: summaries[0],
-          scriptAnalysis,
+          seriesTitle: episodeMetrics.seriesTitle || 'Series',
+          episode: episodeMetrics,
+          datasetLabel: resolvedDatasetLabel,
+          scriptVersionLabel,
+          seriesBenchmarks: {
+            meanCompletionRate: seriesIntel.seriesStats.meanCompletionRate,
+            meanContinuationRate: seriesIntel.seriesStats.meanContinuationRate,
+            episodeCount: seriesSummaries.length,
+          },
+          deterministicLimitations: readiness.dataLimitations,
+          maxRecommendedConfidence: readiness.maxRecommendedConfidence,
+          scriptAnalysis: {
+            episode_summary: latestAnalysis.episodeSummary,
+            opening_hook: latestAnalysis.openingHook as ScoreDimension,
+            conflict: latestAnalysis.conflict as ScoreDimension,
+            emotional_engagement: latestAnalysis.emotionalEngagement as ScoreDimension,
+            pacing: latestAnalysis.pacing as ScoreDimension,
+            character_development: latestAnalysis.characterDevelopment as ScoreDimension | null,
+            dialogue_quality: latestAnalysis.dialogueQuality as ScoreDimension | null,
+            cliffhanger: latestAnalysis.cliffhanger as ScoreDimension,
+          },
         });
 
+        // Replace only previous insights for this episode + dataSource (preserve separation between uploaded & demo)
         await db
           .delete(aiInsights)
-          .where(and(eq(aiInsights.episodeId, episodeId), eq(aiInsights.workspaceId, req.workspace!.id)));
+          .where(
+            and(
+              eq(aiInsights.episodeId, episodeId),
+              eq(aiInsights.workspaceId, req.workspace!.id),
+              eq(aiInsights.dataSource, resolvedDataSource)
+            )
+          );
 
         const inserted = await db
           .insert(aiInsights)
           .values(
             generated.map((item) => ({
               workspaceId: req.workspace!.id,
-              seriesId: summaries[0].seriesId,
+              seriesId: episodeMetrics.seriesId,
               episodeId,
+              scriptId: targetScript?.id ?? latestAnalysis.scriptId ?? null,
+              scriptVersionNumber: targetScript?.versionNumber ?? latestAnalysis.scriptVersionNumber ?? 1,
+              analysisId: latestAnalysis.id,
+              importId: episodeMetrics.importId ?? importId ?? null,
+              dataSource: resolvedDataSource,
+              datasetLabel: resolvedDatasetLabel,
               insightCategory: 'correlation',
               title: item.title,
               measuredEvidence: item.measured_evidence,
               scriptEvidence: item.script_evidence,
               combinedInterpretation: item.combined_interpretation,
               confidenceLevel: item.confidence_level,
+              alternativeExplanations: item.alternative_explanations,
+              dataLimitations: item.data_limitations,
               suggestedExperiment: item.suggested_experiment,
+              isDemoData: resolvedDataSource === 'demo',
             }))
           )
           .returning();
 
+        await recordAuditLog({
+          workspaceId: req.workspace!.id,
+          userId: req.authUser!.id,
+          action: 'ai.correlation_generated',
+          resourceType: 'ai_insight',
+          resourceId: inserted[0]?.id ?? episodeId,
+          details: {
+            episodeId,
+            scriptId: targetScript?.id ?? null,
+            scriptVersionNumber: targetScript?.versionNumber ?? null,
+            dataSource: resolvedDataSource,
+            importId: episodeMetrics.importId ?? null,
+            count: inserted.length,
+          },
+          ipAddress: req.ip,
+        });
+
         return res.status(201).json({
-          insights: inserted,
+          insights: inserted.map((ins) => ({
+            ...ins,
+            scriptVersionLabel: targetScript?.versionLabel ?? null,
+            scriptTitle: targetScript?.scriptTitle ?? null,
+          })),
+          readiness,
+          confidenceTaxonomy: CORRELATION_CONFIDENCE_TAXONOMY,
           methodologyNote:
-            'Combined insights represent observational correlations and creative hypotheses to test—not proven causation.',
+            'Combined insights represent observational correlations and creative hypotheses to test—never proven causation.',
         });
       } catch (error: any) {
         console.error('Combined insights generation error:', error);
@@ -1878,32 +2902,197 @@ export function createApiRouter(): Router {
 
   router.get('/ai/insights', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
     try {
-      const seriesId = req.query.seriesId && /^\d+$/.test(String(req.query.seriesId))
-        ? Number(req.query.seriesId)
-        : undefined;
+      const seriesId =
+        req.query.seriesId && /^\d+$/.test(String(req.query.seriesId))
+          ? Number(req.query.seriesId)
+          : undefined;
+      const episodeId =
+        req.query.episodeId && /^\d+$/.test(String(req.query.episodeId))
+          ? Number(req.query.episodeId)
+          : undefined;
+      const importId =
+        req.query.importId && /^\d+$/.test(String(req.query.importId))
+          ? Number(req.query.importId)
+          : undefined;
+      const requestedSource = parseDataSourceParam(req.query.dataSource);
+
+      const dataSourceMeta = await resolveWorkspaceDataSource(
+        req.workspace!.id,
+        requestedSource,
+        seriesId
+      );
+
+      const conditions = [eq(aiInsights.workspaceId, req.workspace!.id)];
+      if (seriesId) conditions.push(eq(aiInsights.seriesId, seriesId));
+      if (episodeId) conditions.push(eq(aiInsights.episodeId, episodeId));
+      if (dataSourceMeta.activeSource === 'uploaded') {
+        conditions.push(eq(aiInsights.dataSource, 'uploaded'));
+      } else if (dataSourceMeta.activeSource === 'demo') {
+        conditions.push(eq(aiInsights.dataSource, 'demo'));
+      }
+      if (importId) {
+        conditions.push(eq(aiInsights.importId, importId));
+      }
+
       const rows = await db
         .select({
           insight: aiInsights,
           episodeNumber: episodes.episodeNumber,
           episodeTitle: episodes.title,
           seriesTitle: series.title,
+          scriptVersionLabel: scripts.versionLabel,
+          scriptTitle: scripts.scriptTitle,
         })
         .from(aiInsights)
         .leftJoin(episodes, eq(aiInsights.episodeId, episodes.id))
         .leftJoin(series, eq(aiInsights.seriesId, series.id))
-        .where(
-          seriesId
-            ? and(eq(aiInsights.workspaceId, req.workspace!.id), eq(aiInsights.seriesId, seriesId))
-            : eq(aiInsights.workspaceId, req.workspace!.id)
-        )
+        .leftJoin(scripts, eq(aiInsights.scriptId, scripts.id))
+        .where(and(...conditions))
         .orderBy(desc(aiInsights.createdAt));
 
+      // Build series-level correlation readiness matrix so UI can show exact missing-data reasons
+      let readinessSummary: {
+        totalEpisodes: number;
+        withAnalyticsCount: number;
+        withScriptCount: number;
+        withAnalysisCount: number;
+        readyCount: number;
+        episodes: Array<{
+          episodeId: number;
+          episodeNumber: number;
+          episodeTitle: string;
+          hasAnalytics: boolean;
+          hasRetentionCurve: boolean;
+          hasScript: boolean;
+          hasScriptAnalysis: boolean;
+          canCorrelate: boolean;
+          missingRequirements: string[];
+          scripts: Array<{
+            id: number;
+            versionNumber: number;
+            versionLabel: string;
+            hasAnalysis: boolean;
+          }>;
+        }>;
+      } | null = null;
+
+      if (seriesId) {
+        const epRows = await db
+          .select()
+          .from(episodes)
+          .where(and(eq(episodes.seriesId, seriesId), eq(episodes.workspaceId, req.workspace!.id)))
+          .orderBy(episodes.episodeNumber);
+
+        const epIds = epRows.map((e) => e.id);
+        const metricSummaries = await buildEpisodeMetricSummaries(
+          req.workspace!.id,
+          req.workspace!.retentionStrongThreshold,
+          req.workspace!.retentionWeakThreshold,
+          {
+            seriesId,
+            dataSource: dataSourceMeta.activeSource,
+            importId,
+          }
+        );
+        const metricsByEpId = new Map(metricSummaries.map((m) => [m.episodeId, m]));
+
+        const allScripts =
+          epIds.length > 0
+            ? await db
+                .select()
+                .from(scripts)
+                .where(and(eq(scripts.workspaceId, req.workspace!.id), inArray(scripts.episodeId, epIds)))
+                .orderBy(desc(scripts.versionNumber), desc(scripts.createdAt))
+            : [];
+
+        const allAnalyses =
+          epIds.length > 0
+            ? await db
+                .select({
+                  id: aiScriptAnalyses.id,
+                  episodeId: aiScriptAnalyses.episodeId,
+                  scriptId: aiScriptAnalyses.scriptId,
+                })
+                .from(aiScriptAnalyses)
+                .where(
+                  and(
+                    eq(aiScriptAnalyses.workspaceId, req.workspace!.id),
+                    inArray(aiScriptAnalyses.episodeId, epIds)
+                  )
+                )
+            : [];
+
+        const analyzedScriptIds = new Set(
+          allAnalyses.map((a) => a.scriptId).filter((id): id is number => id !== null)
+        );
+        const analyzedEpisodeIds = new Set(allAnalyses.map((a) => a.episodeId));
+
+        const episodeReadiness = epRows.map((ep) => {
+          const epScripts = allScripts.filter((s) => s.episodeId === ep.id);
+          const epMetric = metricsByEpId.get(ep.id) ?? null;
+          const hasScript = epScripts.length > 0;
+          const hasScriptAnalysis =
+            analyzedEpisodeIds.has(ep.id) &&
+            (epScripts.some((s) => analyzedScriptIds.has(s.id)) || epScripts.length === 1);
+
+          const check = assessCorrelationReadiness({
+            episode: epMetric,
+            hasScript,
+            hasScriptAnalysis,
+            dataSourceLabel: dataSourceMeta.sourceLabel,
+            isDemoData: dataSourceMeta.activeSource === 'demo',
+            seriesEpisodeCount: metricSummaries.length,
+          });
+
+          return {
+            episodeId: ep.id,
+            episodeNumber: ep.episodeNumber,
+            episodeTitle: ep.title,
+            hasAnalytics: check.hasAnalytics,
+            hasRetentionCurve: check.hasRetentionCurve,
+            hasScript: check.hasScript,
+            hasScriptAnalysis: check.hasScriptAnalysis,
+            canCorrelate: check.canCorrelate,
+            missingRequirements: check.missingRequirements,
+            scripts: epScripts.map((s) => ({
+              id: s.id,
+              versionNumber: s.versionNumber,
+              versionLabel: s.versionLabel,
+              hasAnalysis:
+                analyzedScriptIds.has(s.id) ||
+                (epScripts.length === 1 && analyzedEpisodeIds.has(ep.id)),
+            })),
+          };
+        });
+
+        readinessSummary = {
+          totalEpisodes: episodeReadiness.length,
+          withAnalyticsCount: episodeReadiness.filter((e) => e.hasAnalytics).length,
+          withScriptCount: episodeReadiness.filter((e) => e.hasScript).length,
+          withAnalysisCount: episodeReadiness.filter((e) => e.hasScriptAnalysis).length,
+          readyCount: episodeReadiness.filter((e) => e.canCorrelate).length,
+          episodes: episodeReadiness,
+        };
+      }
+
       return res.json({
+        dataSourceMeta,
+        confidenceTaxonomy: CORRELATION_CONFIDENCE_TAXONOMY,
+        readinessSummary,
         insights: rows.map((r) => ({
           ...r.insight,
+          confidenceLevel: normalizeConfidenceLevel(r.insight.confidenceLevel),
           episodeNumber: r.episodeNumber,
           episodeTitle: r.episodeTitle,
           seriesTitle: r.seriesTitle,
+          scriptVersionLabel: r.scriptVersionLabel,
+          scriptTitle: r.scriptTitle,
+          alternativeExplanations: Array.isArray(r.insight.alternativeExplanations)
+            ? r.insight.alternativeExplanations
+            : [],
+          dataLimitations: Array.isArray(r.insight.dataLimitations)
+            ? r.insight.dataLimitations
+            : [],
         })),
       });
     } catch (error) {
@@ -1918,23 +3107,115 @@ export function createApiRouter(): Router {
   const experimentSchema = z.object({
     seriesId: z.coerce.number().int().positive(),
     episodeId: z.coerce.number().int().positive().optional().nullable(),
+    baselineScriptId: z.coerce.number().int().positive().optional().nullable(),
+    revisedScriptId: z.coerce.number().int().positive().optional().nullable(),
     name: z.string().trim().min(2).max(160),
+    changeCategory: z.enum(CREATIVE_CHANGE_CATEGORIES).default('Opening Hook'),
     hypothesis: z.string().trim().min(5).max(1000),
+    expectedOutcome: z.string().trim().max(1000).default(''),
     originalVersion: z.string().trim().min(2).max(1000),
     testVersion: z.string().trim().min(2).max(1000),
-    primarySuccessMetric: z.string().trim().min(2).max(120).default('Completion Rate'),
-    comparisonDesign: z
-      .enum(['Before-and-After Observational Comparison', 'Randomized Controlled Split (External Platform)'])
-      .default('Before-and-After Observational Comparison'),
+    primarySuccessMetric: z.string().trim().min(2).max(120).default('Completion Rate (%)'),
+    secondaryMetrics: z.array(z.string().trim().min(1).max(120)).max(6).default([]),
+    comparisonDesign: z.enum(COMPARISON_DESIGNS).default('Before-and-After Observational Comparison'),
     startDate: z.string().trim().max(30).optional().nullable(),
     endDate: z.string().trim().max(30).optional().nullable(),
     status: z.enum(['Draft', 'Planned', 'Running', 'Completed', 'Archived']).default('Draft'),
     notes: z.string().trim().max(1500).default(''),
   });
 
+  // Lightweight saved script version list for Experiment Lab script-version pickers
+  router.get(
+    '/episodes/:episodeId/scripts',
+    requireAuth,
+    requireWorkspace(ALL_ROLES),
+    async (req: AuthedRequest, res) => {
+      const episodeId = Number(req.params.episodeId);
+      if (!Number.isInteger(episodeId) || episodeId <= 0) {
+        return res.status(400).json({ error: 'Invalid episode id.' });
+      }
+      try {
+        const wsId = req.workspace!.id;
+        const [ep] = await db
+          .select({ id: episodes.id })
+          .from(episodes)
+          .where(and(eq(episodes.id, episodeId), eq(episodes.workspaceId, wsId)))
+          .limit(1);
+        if (!ep) {
+          return res.status(404).json({ error: 'Episode not found in this workspace.' });
+        }
+
+        const scriptRows = await db
+          .select({
+            id: scripts.id,
+            scriptTitle: scripts.scriptTitle,
+            versionNumber: scripts.versionNumber,
+            versionLabel: scripts.versionLabel,
+            wordCount: scripts.wordCount,
+            estimatedDurationSeconds: scripts.estimatedDurationSeconds,
+            fileName: scripts.fileName,
+            createdAt: scripts.createdAt,
+          })
+          .from(scripts)
+          .where(and(eq(scripts.episodeId, episodeId), eq(scripts.workspaceId, wsId)))
+          .orderBy(desc(scripts.versionNumber), desc(scripts.createdAt));
+
+        const scriptIds = scriptRows.map((s) => s.id);
+        const scoreByScriptId = new Map<number, number | null>();
+        if (scriptIds.length > 0) {
+          const analyses = await db
+            .select({
+              scriptId: aiScriptAnalyses.scriptId,
+              overallScore: aiScriptAnalyses.overallScore,
+              createdAt: aiScriptAnalyses.createdAt,
+            })
+            .from(aiScriptAnalyses)
+            .where(
+              and(
+                eq(aiScriptAnalyses.workspaceId, wsId),
+                inArray(aiScriptAnalyses.scriptId, scriptIds)
+              )
+            )
+            .orderBy(desc(aiScriptAnalyses.createdAt));
+
+          for (const a of analyses) {
+            if (a.scriptId && !scoreByScriptId.has(a.scriptId)) {
+              scoreByScriptId.set(a.scriptId, a.overallScore ?? null);
+            }
+          }
+        }
+
+        return res.json({
+          scripts: scriptRows.map((s) => ({
+            ...s,
+            overallScore: scoreByScriptId.get(s.id) ?? null,
+          })),
+        });
+      } catch (error) {
+        console.error('List episode scripts error:', error);
+        return res.status(500).json({ error: 'Unable to load episode script versions.' });
+      }
+    }
+  );
+
   router.get('/experiments', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
     try {
       const wsId = req.workspace!.id;
+      const filterSeriesId = req.query.seriesId ? Number(req.query.seriesId) : null;
+      const filterStatus = typeof req.query.status === 'string' ? req.query.status : '';
+      const filterCategory = typeof req.query.category === 'string' ? req.query.category : '';
+
+      const whereClauses = [eq(experiments.workspaceId, wsId)];
+      if (filterSeriesId && Number.isInteger(filterSeriesId)) {
+        whereClauses.push(eq(experiments.seriesId, filterSeriesId));
+      }
+      if (filterStatus && filterStatus !== 'All') {
+        whereClauses.push(eq(experiments.status, filterStatus));
+      }
+      if (filterCategory && filterCategory !== 'All') {
+        whereClauses.push(eq(experiments.changeCategory, filterCategory));
+      }
+
       const rows = await db
         .select({
           exp: experiments,
@@ -1945,7 +3226,7 @@ export function createApiRouter(): Router {
         .from(experiments)
         .innerJoin(series, eq(experiments.seriesId, series.id))
         .leftJoin(episodes, eq(experiments.episodeId, episodes.id))
-        .where(eq(experiments.workspaceId, wsId))
+        .where(and(...whereClauses))
         .orderBy(desc(experiments.createdAt));
 
       const results = await db
@@ -1954,21 +3235,120 @@ export function createApiRouter(): Router {
         .where(eq(experimentResults.workspaceId, wsId))
         .orderBy(desc(experimentResults.recordedAt));
 
-      const resultsByExp = new Map<number, typeof results>();
+      const linkedScriptIds = Array.from(
+        new Set(
+          rows
+            .flatMap((r) => [r.exp.baselineScriptId, r.exp.revisedScriptId])
+            .filter((id): id is number => typeof id === 'number' && id > 0)
+        )
+      );
+
+      const scriptMetaMap = new Map<
+        number,
+        {
+          id: number;
+          scriptTitle: string;
+          versionNumber: number;
+          versionLabel: string;
+          wordCount: number;
+          overallScore: number | null;
+        }
+      >();
+
+      if (linkedScriptIds.length > 0) {
+        const linkedScripts = await db
+          .select({
+            id: scripts.id,
+            scriptTitle: scripts.scriptTitle,
+            versionNumber: scripts.versionNumber,
+            versionLabel: scripts.versionLabel,
+            wordCount: scripts.wordCount,
+          })
+          .from(scripts)
+          .where(and(eq(scripts.workspaceId, wsId), inArray(scripts.id, linkedScriptIds)));
+
+        const linkedAnalyses = await db
+          .select({
+            scriptId: aiScriptAnalyses.scriptId,
+            overallScore: aiScriptAnalyses.overallScore,
+          })
+          .from(aiScriptAnalyses)
+          .where(
+            and(
+              eq(aiScriptAnalyses.workspaceId, wsId),
+              inArray(aiScriptAnalyses.scriptId, linkedScriptIds)
+            )
+          )
+          .orderBy(desc(aiScriptAnalyses.createdAt));
+
+        const scoreMap = new Map<number, number | null>();
+        for (const a of linkedAnalyses) {
+          if (a.scriptId && !scoreMap.has(a.scriptId)) {
+            scoreMap.set(a.scriptId, a.overallScore ?? null);
+          }
+        }
+
+        for (const s of linkedScripts) {
+          scriptMetaMap.set(s.id, {
+            ...s,
+            overallScore: scoreMap.get(s.id) ?? null,
+          });
+        }
+      }
+
+      const resultsByExp = new Map<number, Array<typeof results[number] & { deltaRelativePercent: number | null }>>();
       for (const r of results) {
+        const calc = computeExperimentResultDelta(r.baselineValue, r.testValue);
+        const enriched = {
+          ...r,
+          deltaAbsolute: calc.deltaAbsolute,
+          deltaRelativePercent:
+            typeof r.deltaRelativePercent === 'number'
+              ? r.deltaRelativePercent
+              : calc.deltaRelativePercent,
+        };
         const list = resultsByExp.get(r.experimentId) ?? [];
-        list.push(r);
+        list.push(enriched);
         resultsByExp.set(r.experimentId, list);
       }
 
-      return res.json({
-        experiments: rows.map((r) => ({
+      const enrichedExperiments = rows.map((r) => {
+        const expResults = resultsByExp.get(r.exp.id) ?? [];
+        const designMeta = getComparisonDesignMeta(r.exp.comparisonDesign);
+        const outcomeSummary = summarizeExperimentOutcomes(expResults, r.exp.comparisonDesign);
+        return {
           ...r.exp,
+          secondaryMetrics: Array.isArray(r.exp.secondaryMetrics) ? r.exp.secondaryMetrics : [],
+          isControlledAbTest: designMeta.isControlledAbTest,
           seriesTitle: r.seriesTitle,
           episodeNumber: r.episodeNumber,
           episodeTitle: r.episodeTitle,
-          results: resultsByExp.get(r.exp.id) ?? [],
+          baselineScript: r.exp.baselineScriptId
+            ? scriptMetaMap.get(r.exp.baselineScriptId) ?? null
+            : null,
+          revisedScript: r.exp.revisedScriptId
+            ? scriptMetaMap.get(r.exp.revisedScriptId) ?? null
+            : null,
+          results: expResults,
+          outcomeSummary,
+        };
+      });
+
+      return res.json({
+        experiments: enrichedExperiments,
+        summary: {
+          total: enrichedExperiments.length,
+          runningCount: enrichedExperiments.filter((e) => e.status === 'Running').length,
+          completedCount: enrichedExperiments.filter((e) => e.status === 'Completed').length,
+          observationalCount: enrichedExperiments.filter((e) => !e.isControlledAbTest).length,
+          controlledAbCount: enrichedExperiments.filter((e) => e.isControlledAbTest).length,
+        },
+        changeCategories: CREATIVE_CHANGE_CATEGORY_META,
+        comparisonDesigns: COMPARISON_DESIGNS.map((design) => ({
+          design,
+          ...COMPARISON_DESIGN_META[design],
         })),
+        metricOptions: EXPERIMENT_METRIC_OPTIONS,
       });
     } catch (error) {
       console.error('List experiments error:', error);
@@ -1982,24 +3362,89 @@ export function createApiRouter(): Router {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid experiment details.' });
     }
     try {
+      const wsId = req.workspace!.id;
       const [sr] = await db
         .select()
         .from(series)
-        .where(and(eq(series.id, parsed.data.seriesId), eq(series.workspaceId, req.workspace!.id)))
+        .where(and(eq(series.id, parsed.data.seriesId), eq(series.workspaceId, wsId)))
         .limit(1);
       if (!sr) return res.status(404).json({ error: 'Selected series not found in this workspace.' });
+
+      if (parsed.data.episodeId) {
+        const [ep] = await db
+          .select({ id: episodes.id })
+          .from(episodes)
+          .where(
+            and(
+              eq(episodes.id, parsed.data.episodeId),
+              eq(episodes.seriesId, parsed.data.seriesId),
+              eq(episodes.workspaceId, wsId)
+            )
+          )
+          .limit(1);
+        if (!ep) {
+          return res.status(404).json({ error: 'Selected episode does not belong to this series.' });
+        }
+      }
+
+      if (
+        parsed.data.baselineScriptId &&
+        parsed.data.revisedScriptId &&
+        parsed.data.baselineScriptId === parsed.data.revisedScriptId
+      ) {
+        return res
+          .status(400)
+          .json({ error: 'Original and revised script versions must be two different saved drafts.' });
+      }
+
+      for (const sid of [parsed.data.baselineScriptId, parsed.data.revisedScriptId]) {
+        if (sid) {
+          const [sc] = await db
+            .select({ id: scripts.id })
+            .from(scripts)
+            .where(and(eq(scripts.id, sid), eq(scripts.workspaceId, wsId)))
+            .limit(1);
+          if (!sc) {
+            return res
+              .status(404)
+              .json({ error: 'Selected script version was not found in this workspace.' });
+          }
+        }
+      }
+
+      const designMeta = getComparisonDesignMeta(parsed.data.comparisonDesign);
 
       const [created] = await db
         .insert(experiments)
         .values({
-          workspaceId: req.workspace!.id,
+          workspaceId: wsId,
           ...parsed.data,
           episodeId: parsed.data.episodeId || null,
+          baselineScriptId: parsed.data.baselineScriptId || null,
+          revisedScriptId: parsed.data.revisedScriptId || null,
+          secondaryMetrics: parsed.data.secondaryMetrics ?? [],
+          isControlledAbTest: designMeta.isControlledAbTest,
+          isDemoData: false,
           startDate: parsed.data.startDate || null,
           endDate: parsed.data.endDate || null,
           createdByUserId: req.authUser!.id,
         })
         .returning();
+
+      await recordAuditLog({
+        workspaceId: wsId,
+        userId: req.authUser!.id,
+        action: 'experiment.created',
+        resourceType: 'experiment',
+        resourceId: String(created.id),
+        details: {
+          name: created.name,
+          changeCategory: created.changeCategory,
+          comparisonDesign: created.comparisonDesign,
+          isControlledAbTest: created.isControlledAbTest,
+        },
+        ipAddress: req.ip,
+      });
 
       return res.status(201).json({ experiment: created });
     } catch (error) {
@@ -2015,16 +3460,94 @@ export function createApiRouter(): Router {
       return res.status(400).json({ error: 'Invalid experiment update payload.' });
     }
     try {
+      const wsId = req.workspace!.id;
+
+      if (
+        parsed.data.baselineScriptId &&
+        parsed.data.revisedScriptId &&
+        parsed.data.baselineScriptId === parsed.data.revisedScriptId
+      ) {
+        return res
+          .status(400)
+          .json({ error: 'Original and revised script versions must be two different saved drafts.' });
+      }
+
+      for (const sid of [parsed.data.baselineScriptId, parsed.data.revisedScriptId]) {
+        if (sid) {
+          const [sc] = await db
+            .select({ id: scripts.id })
+            .from(scripts)
+            .where(and(eq(scripts.id, sid), eq(scripts.workspaceId, wsId)))
+            .limit(1);
+          if (!sc) {
+            return res
+              .status(404)
+              .json({ error: 'Selected script version was not found in this workspace.' });
+          }
+        }
+      }
+
+      const updatePayload: Record<string, any> = {
+        ...parsed.data,
+        updatedAt: new Date(),
+      };
+      if (parsed.data.comparisonDesign) {
+        updatePayload.isControlledAbTest = getComparisonDesignMeta(
+          parsed.data.comparisonDesign
+        ).isControlledAbTest;
+      }
+
       const [updated] = await db
         .update(experiments)
-        .set({ ...parsed.data, updatedAt: new Date() })
-        .where(and(eq(experiments.id, expId), eq(experiments.workspaceId, req.workspace!.id)))
+        .set(updatePayload)
+        .where(and(eq(experiments.id, expId), eq(experiments.workspaceId, wsId)))
         .returning();
       if (!updated) return res.status(404).json({ error: 'Experiment not found.' });
+
+      await recordAuditLog({
+        workspaceId: wsId,
+        userId: req.authUser!.id,
+        action: 'experiment.updated',
+        resourceType: 'experiment',
+        resourceId: String(updated.id),
+        details: { status: updated.status, changeCategory: updated.changeCategory },
+        ipAddress: req.ip,
+      });
+
       return res.json({ experiment: updated });
     } catch (error) {
       console.error('Update experiment error:', error);
       return res.status(500).json({ error: 'Unable to update experiment.' });
+    }
+  });
+
+  router.delete('/experiments/:id', requireAuth, requireWorkspace(CREATOR_ROLES), async (req: AuthedRequest, res) => {
+    const expId = Number(req.params.id);
+    if (!Number.isInteger(expId) || expId <= 0) {
+      return res.status(400).json({ error: 'Invalid experiment id.' });
+    }
+    try {
+      const wsId = req.workspace!.id;
+      const [deleted] = await db
+        .delete(experiments)
+        .where(and(eq(experiments.id, expId), eq(experiments.workspaceId, wsId)))
+        .returning();
+      if (!deleted) return res.status(404).json({ error: 'Experiment not found.' });
+
+      await recordAuditLog({
+        workspaceId: wsId,
+        userId: req.authUser!.id,
+        action: 'experiment.deleted',
+        resourceType: 'experiment',
+        resourceId: String(expId),
+        details: { name: deleted.name },
+        ipAddress: req.ip,
+      });
+
+      return res.json({ deleted: true, id: expId });
+    } catch (error) {
+      console.error('Delete experiment error:', error);
+      return res.status(500).json({ error: 'Unable to delete experiment.' });
     }
   });
 
@@ -2036,8 +3559,9 @@ export function createApiRouter(): Router {
       const expId = Number(req.params.id);
       const schema = z.object({
         metricName: z.string().trim().min(2).max(120),
-        baselineValue: z.coerce.number(),
-        testValue: z.coerce.number(),
+        metricUnit: z.enum(['%', 'sec', 'USD', 'count']).default('%'),
+        baselineValue: z.coerce.number().finite(),
+        testValue: z.coerce.number().finite(),
         sampleSizeBaseline: z.coerce.number().int().min(1).optional().nullable(),
         sampleSizeTest: z.coerce.number().int().min(1).optional().nullable(),
         notes: z.string().trim().max(500).default(''),
@@ -2047,33 +3571,85 @@ export function createApiRouter(): Router {
         return res.status(400).json({ error: 'Invalid experiment result values.' });
       }
       try {
+        const wsId = req.workspace!.id;
         const [exp] = await db
           .select()
           .from(experiments)
-          .where(and(eq(experiments.id, expId), eq(experiments.workspaceId, req.workspace!.id)))
+          .where(and(eq(experiments.id, expId), eq(experiments.workspaceId, wsId)))
           .limit(1);
         if (!exp) return res.status(404).json({ error: 'Experiment not found.' });
 
-        const deltaAbsolute = Math.round((parsed.data.testValue - parsed.data.baselineValue) * 100) / 100;
+        const calc = computeExperimentResultDelta(parsed.data.baselineValue, parsed.data.testValue);
+        const designMeta = getComparisonDesignMeta(exp.comparisonDesign);
+
         const [saved] = await db
           .insert(experimentResults)
           .values({
-            workspaceId: req.workspace!.id,
+            workspaceId: wsId,
             experimentId: expId,
             metricName: parsed.data.metricName,
+            metricUnit: parsed.data.metricUnit,
             baselineValue: parsed.data.baselineValue,
             testValue: parsed.data.testValue,
-            deltaAbsolute,
+            deltaAbsolute: calc.deltaAbsolute,
+            deltaRelativePercent: calc.deltaRelativePercent,
+            comparisonIntegrityLabel: designMeta.integrityLabel,
             sampleSizeBaseline: parsed.data.sampleSizeBaseline ?? null,
             sampleSizeTest: parsed.data.sampleSizeTest ?? null,
             notes: parsed.data.notes,
           })
           .returning();
 
+        await recordAuditLog({
+          workspaceId: wsId,
+          userId: req.authUser!.id,
+          action: 'experiment.result_logged',
+          resourceType: 'experiment_result',
+          resourceId: String(saved.id),
+          details: {
+            experimentId: expId,
+            metricName: saved.metricName,
+            deltaAbsolute: saved.deltaAbsolute,
+            deltaRelativePercent: saved.deltaRelativePercent,
+          },
+          ipAddress: req.ip,
+        });
+
         return res.status(201).json({ result: saved });
       } catch (error) {
         console.error('Log experiment result error:', error);
         return res.status(500).json({ error: 'Unable to log experiment result.' });
+      }
+    }
+  );
+
+  router.delete(
+    '/experiments/:id/results/:resultId',
+    requireAuth,
+    requireWorkspace(ANALYST_ROLES),
+    async (req: AuthedRequest, res) => {
+      const expId = Number(req.params.id);
+      const resultId = Number(req.params.resultId);
+      if (!Number.isInteger(expId) || !Number.isInteger(resultId)) {
+        return res.status(400).json({ error: 'Invalid result identifier.' });
+      }
+      try {
+        const wsId = req.workspace!.id;
+        const [deleted] = await db
+          .delete(experimentResults)
+          .where(
+            and(
+              eq(experimentResults.id, resultId),
+              eq(experimentResults.experimentId, expId),
+              eq(experimentResults.workspaceId, wsId)
+            )
+          )
+          .returning();
+        if (!deleted) return res.status(404).json({ error: 'Experiment result not found.' });
+        return res.json({ deleted: true, id: resultId });
+      } catch (error) {
+        console.error('Delete experiment result error:', error);
+        return res.status(500).json({ error: 'Unable to delete experiment result.' });
       }
     }
   );
@@ -2107,6 +3683,8 @@ export function createApiRouter(): Router {
       ]),
       seriesId: z.coerce.number().int().positive().optional().nullable(),
       episodeId: z.coerce.number().int().positive().optional().nullable(),
+      dataSource: z.enum(['uploaded', 'demo', 'all']).optional(),
+      importId: z.coerce.number().int().positive().optional().nullable(),
       dateRangeLabel: z.string().trim().max(80).default('All Available Dates'),
     });
     const parsed = schema.safeParse(req.body);
@@ -2125,6 +3703,12 @@ export function createApiRouter(): Router {
           )[0]
         : null;
 
+      const dataSourceMeta = await resolveWorkspaceDataSource(
+        wsId,
+        parsed.data.dataSource,
+        parsed.data.seriesId ?? undefined
+      );
+
       const summaries = await buildEpisodeMetricSummaries(
         wsId,
         req.workspace!.retentionStrongThreshold,
@@ -2132,6 +3716,8 @@ export function createApiRouter(): Router {
         {
           seriesId: parsed.data.seriesId ?? undefined,
           episodeIds: parsed.data.episodeId ? [parsed.data.episodeId] : undefined,
+          dataSource: parsed.data.importId ? undefined : dataSourceMeta.activeSource,
+          importId: parsed.data.importId ?? undefined,
         }
       );
 
@@ -2165,11 +3751,13 @@ export function createApiRouter(): Router {
         reportType: parsed.data.reportType,
         dateRangeLabel: parsed.data.dateRangeLabel,
         generatedAt: new Date().toISOString(),
-        dataSource: req.workspace!.isDemo ? 'Simulated Demo Dataset' : 'Imported Studio Analytics',
+        dataSource: dataSourceMeta.sourceLabel,
         kpis: {
           totalViews: seriesStats.totalViews,
           avgCompletionRate: seriesStats.meanCompletionRate,
+          avgRetentionPercent: seriesStats.meanRetentionPercent,
           avgContinuationRate: seriesStats.meanContinuationRate,
+          avgRewatchRate: seriesStats.meanRewatchRate,
           paywallConversionRate: seriesStats.overallPaywallConversionRate,
           totalRevenue: seriesStats.totalRevenue,
           episodesIncluded: summaries.length,
@@ -2179,6 +3767,8 @@ export function createApiRouter(): Router {
           episodeTitle: e.episodeTitle,
           views: e.views,
           completionRate: e.completionRate,
+          averageRetentionPercent: e.averageRetentionPercent,
+          rewatchRate: e.rewatchRate,
           continuationRate: e.nextEpisodeContinuationRate,
           paywallConversionRate: e.paywallConversionRate,
           largestDrop: e.largestDropSegment
@@ -2463,6 +4053,371 @@ export function createApiRouter(): Router {
       return res.status(500).json({ error: 'Unable to load workspace settings.' });
     }
   });
+
+  // ==========================================================================
+  // PILOT READINESS, CONTEXTUAL FEEDBACK & DATA PRIVACY / DELETION
+  // ==========================================================================
+  router.get('/pilot/status', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
+    try {
+      const wsId = req.workspace!.id;
+      const [ws] = await db.select().from(workspaces).where(eq(workspaces.id, wsId)).limit(1);
+
+      const [
+        importsRows,
+        seriesRows,
+        scriptRows,
+        analysesRows,
+        insightsRows,
+        expRows,
+        expResultRows,
+        reportRows,
+        feedbackRows,
+        memberRows,
+      ] = await Promise.all([
+        db
+          .select({ id: analyticsImports.id, isDemoData: analyticsImports.isDemoData })
+          .from(analyticsImports)
+          .where(eq(analyticsImports.workspaceId, wsId)),
+        db
+          .select({ id: series.id, isDemoData: series.isDemoData })
+          .from(series)
+          .where(eq(series.workspaceId, wsId)),
+        db
+          .select({
+            id: scripts.id,
+            versionNumber: scripts.versionNumber,
+            fileName: scripts.fileName,
+            seriesIsDemo: series.isDemoData,
+          })
+          .from(scripts)
+          .innerJoin(episodes, eq(scripts.episodeId, episodes.id))
+          .innerJoin(series, eq(episodes.seriesId, series.id))
+          .where(eq(scripts.workspaceId, wsId)),
+        db
+          .select({ id: aiScriptAnalyses.id, isDemoData: aiScriptAnalyses.isDemoData })
+          .from(aiScriptAnalyses)
+          .where(eq(aiScriptAnalyses.workspaceId, wsId)),
+        db
+          .select({
+            id: aiInsights.id,
+            isDemoData: aiInsights.isDemoData,
+            dataSource: aiInsights.dataSource,
+          })
+          .from(aiInsights)
+          .where(eq(aiInsights.workspaceId, wsId)),
+        db
+          .select({ id: experiments.id, isDemoData: experiments.isDemoData })
+          .from(experiments)
+          .where(eq(experiments.workspaceId, wsId)),
+        db
+          .select({ id: experimentResults.id, expIsDemo: experiments.isDemoData })
+          .from(experimentResults)
+          .innerJoin(experiments, eq(experimentResults.experimentId, experiments.id))
+          .where(eq(experimentResults.workspaceId, wsId)),
+        db
+          .select({ id: reports.id })
+          .from(reports)
+          .where(eq(reports.workspaceId, wsId)),
+        db
+          .select({
+            id: pilotFeedback.id,
+            rating: pilotFeedback.rating,
+            category: pilotFeedback.category,
+            status: pilotFeedback.status,
+            wouldUseWeekly: pilotFeedback.wouldUseWeekly,
+          })
+          .from(pilotFeedback)
+          .where(eq(pilotFeedback.workspaceId, wsId)),
+        db
+          .select({ id: workspaceMembers.id })
+          .from(workspaceMembers)
+          .where(eq(workspaceMembers.workspaceId, wsId)),
+      ]);
+
+      const isDemoSeedScript = (s: {
+        versionNumber: number;
+        fileName: string;
+        seriesIsDemo: boolean;
+      }) => s.seriesIsDemo && s.versionNumber === 1 && s.fileName.startsWith('the_last_promise_ep');
+
+      const readiness = evaluatePilotReadiness({
+        isDemoWorkspace: Boolean(ws?.isDemo),
+        uploadedCsvImports: importsRows.filter((i) => !i.isDemoData).length,
+        demoCsvImports: importsRows.filter((i) => i.isDemoData).length,
+        studioSeriesCount: seriesRows.filter((s) => !s.isDemoData).length,
+        demoSeriesCount: seriesRows.filter((s) => s.isDemoData).length,
+        studioScriptsCount: scriptRows.filter((s) => !isDemoSeedScript(s)).length,
+        demoScriptsCount: scriptRows.filter((s) => isDemoSeedScript(s)).length,
+        studioAnalysesCount: analysesRows.filter((a) => !a.isDemoData).length,
+        demoAnalysesCount: analysesRows.filter((a) => a.isDemoData).length,
+        studioCorrelationsCount: insightsRows.filter(
+          (i) => !i.isDemoData && i.dataSource !== 'demo'
+        ).length,
+        demoCorrelationsCount: insightsRows.filter(
+          (i) => i.isDemoData || i.dataSource === 'demo'
+        ).length,
+        studioExperimentsCount: expRows.filter((e) => !e.isDemoData).length,
+        demoExperimentsCount: expRows.filter((e) => e.isDemoData).length,
+        studioExperimentResultsCount: expResultRows.filter((r) => !r.expIsDemo).length,
+        demoExperimentResultsCount: expResultRows.filter((r) => r.expIsDemo).length,
+        reportsCount: reportRows.length,
+        feedbackCount: feedbackRows.length,
+        activeMembersCount: memberRows.length,
+      });
+
+      const feedbackSummary = summarizePilotFeedback(feedbackRows);
+
+      return res.json({
+        readiness,
+        feedbackSummary,
+        feedbackCategories: PILOT_FEEDBACK_CATEGORIES,
+      });
+    } catch (error) {
+      console.error('Pilot status error:', error);
+      return res.status(500).json({ error: 'Unable to compute pilot readiness status.' });
+    }
+  });
+
+  router.get('/pilot/feedback', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
+    try {
+      const wsId = req.workspace!.id;
+      const rows = await db
+        .select({
+          feedback: pilotFeedback,
+          authorName: users.name,
+          authorEmail: users.email,
+        })
+        .from(pilotFeedback)
+        .leftJoin(users, eq(pilotFeedback.userId, users.id))
+        .where(eq(pilotFeedback.workspaceId, wsId))
+        .orderBy(desc(pilotFeedback.createdAt))
+        .limit(100);
+
+      const items = rows.map((r) => ({
+        ...r.feedback,
+        authorName: r.authorName || 'Workspace Member',
+        authorEmail: r.authorEmail || '',
+      }));
+
+      return res.json({
+        feedback: items,
+        summary: summarizePilotFeedback(items),
+        categories: PILOT_FEEDBACK_CATEGORIES,
+        statuses: PILOT_FEEDBACK_STATUSES,
+      });
+    } catch (error) {
+      console.error('List pilot feedback error:', error);
+      return res.status(500).json({ error: 'Unable to load pilot feedback.' });
+    }
+  });
+
+  router.post('/pilot/feedback', requireAuth, requireWorkspace(ALL_ROLES), async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      pagePath: z.string().trim().min(1).max(200).default('/'),
+      pageTitle: z.string().trim().min(1).max(120).default('Overview'),
+      contextEntityType: z.string().trim().max(60).optional().nullable(),
+      contextEntityId: z.string().trim().max(80).optional().nullable(),
+      contextLabel: z.string().trim().max(200).optional().nullable(),
+      category: z.enum(PILOT_FEEDBACK_CATEGORIES).default('Usefulness'),
+      rating: z.coerce.number().int().min(1).max(5),
+      wouldUseWeekly: z.boolean().optional().nullable(),
+      comment: z.string().trim().min(5, 'Please include at least 5 characters of feedback.').max(2000),
+    });
+
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res
+        .status(400)
+        .json({ error: parsed.error.issues[0]?.message || 'Invalid pilot feedback submission.' });
+    }
+
+    try {
+      const wsId = req.workspace!.id;
+      const [created] = await db
+        .insert(pilotFeedback)
+        .values({
+          workspaceId: wsId,
+          userId: req.authUser!.id,
+          pagePath: parsed.data.pagePath,
+          pageTitle: parsed.data.pageTitle,
+          contextEntityType: parsed.data.contextEntityType || null,
+          contextEntityId: parsed.data.contextEntityId || null,
+          contextLabel: parsed.data.contextLabel || null,
+          category: parsed.data.category,
+          rating: parsed.data.rating,
+          wouldUseWeekly:
+            typeof parsed.data.wouldUseWeekly === 'boolean' ? parsed.data.wouldUseWeekly : null,
+          comment: parsed.data.comment,
+          status: 'Open',
+        })
+        .returning();
+
+      await recordAuditLog({
+        workspaceId: wsId,
+        userId: req.authUser!.id,
+        action: 'pilot.feedback_submitted',
+        resourceType: 'pilot_feedback',
+        resourceId: String(created.id),
+        details: {
+          pagePath: created.pagePath,
+          category: created.category,
+          rating: created.rating,
+        },
+        ipAddress: req.ip,
+      });
+
+      return res.status(201).json({ feedback: created });
+    } catch (error) {
+      console.error('Submit pilot feedback error:', error);
+      return res.status(500).json({ error: 'Unable to submit pilot feedback.' });
+    }
+  });
+
+  router.put('/pilot/feedback/:id', requireAuth, requireWorkspace(ADMIN_ROLES), async (req: AuthedRequest, res) => {
+    const fbId = Number(req.params.id);
+    const schema = z.object({
+      status: z.enum(PILOT_FEEDBACK_STATUSES),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!Number.isInteger(fbId) || !parsed.success) {
+      return res.status(400).json({ error: 'Invalid feedback status update.' });
+    }
+    try {
+      const wsId = req.workspace!.id;
+      const [updated] = await db
+        .update(pilotFeedback)
+        .set({ status: parsed.data.status })
+        .where(and(eq(pilotFeedback.id, fbId), eq(pilotFeedback.workspaceId, wsId)))
+        .returning();
+      if (!updated) return res.status(404).json({ error: 'Feedback record not found.' });
+      return res.json({ feedback: updated });
+    } catch (error) {
+      console.error('Update pilot feedback error:', error);
+      return res.status(500).json({ error: 'Unable to update feedback status.' });
+    }
+  });
+
+  router.post(
+    '/workspaces/current/purge-data',
+    requireAuth,
+    requireWorkspace(ADMIN_ROLES),
+    async (req: AuthedRequest, res) => {
+      const schema = z.object({
+        scope: z.enum(['uploaded_data', 'all_workspace_data']),
+        confirmationText: z.literal('DELETE', {
+          message: 'Type DELETE exactly to confirm permanent data removal.',
+        }),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res
+          .status(400)
+          .json({ error: parsed.error.issues[0]?.message || 'Confirmation required.' });
+      }
+
+      try {
+        const wsId = req.workspace!.id;
+        const [ws] = await db.select().from(workspaces).where(eq(workspaces.id, wsId)).limit(1);
+        if (!ws) return res.status(404).json({ error: 'Workspace not found.' });
+
+        if (parsed.data.scope === 'all_workspace_data' && ws.isDemo) {
+          return res.status(400).json({
+            error:
+              'The shared Simulated Demo Studio cannot be wiped completely. Use "Delete Uploaded Studio Data" to remove custom uploads from this workspace, or create a dedicated Studio Workspace.',
+          });
+        }
+
+        const deletedSummary: Record<string, number> = {};
+
+        if (parsed.data.scope === 'uploaded_data') {
+          const delInsights = await db
+            .delete(aiInsights)
+            .where(and(eq(aiInsights.workspaceId, wsId), eq(aiInsights.isDemoData, false)))
+            .returning({ id: aiInsights.id });
+          const delAnalyses = await db
+            .delete(aiScriptAnalyses)
+            .where(
+              and(eq(aiScriptAnalyses.workspaceId, wsId), eq(aiScriptAnalyses.isDemoData, false))
+            )
+            .returning({ id: aiScriptAnalyses.id });
+          const delExps = await db
+            .delete(experiments)
+            .where(and(eq(experiments.workspaceId, wsId), eq(experiments.isDemoData, false)))
+            .returning({ id: experiments.id });
+          const delAnalytics = await db
+            .delete(episodeAnalytics)
+            .where(
+              and(eq(episodeAnalytics.workspaceId, wsId), eq(episodeAnalytics.isDemoData, false))
+            )
+            .returning({ id: episodeAnalytics.id });
+          const delImports = await db
+            .delete(analyticsImports)
+            .where(
+              and(eq(analyticsImports.workspaceId, wsId), eq(analyticsImports.isDemoData, false))
+            )
+            .returning({ id: analyticsImports.id });
+          const delSeries = await db
+            .delete(series)
+            .where(and(eq(series.workspaceId, wsId), eq(series.isDemoData, false)))
+            .returning({ id: series.id });
+          const delFeedback = await db
+            .delete(pilotFeedback)
+            .where(eq(pilotFeedback.workspaceId, wsId))
+            .returning({ id: pilotFeedback.id });
+
+          deletedSummary.series = delSeries.length;
+          deletedSummary.analyticsImports = delImports.length;
+          deletedSummary.episodeAnalytics = delAnalytics.length;
+          deletedSummary.aiScriptAnalyses = delAnalyses.length;
+          deletedSummary.aiInsights = delInsights.length;
+          deletedSummary.experiments = delExps.length;
+          deletedSummary.pilotFeedback = delFeedback.length;
+        } else {
+          // all_workspace_data on a non-demo studio workspace
+          const delSeries = await db
+            .delete(series)
+            .where(eq(series.workspaceId, wsId))
+            .returning({ id: series.id });
+          const delImports = await db
+            .delete(analyticsImports)
+            .where(eq(analyticsImports.workspaceId, wsId))
+            .returning({ id: analyticsImports.id });
+          const delReports = await db
+            .delete(reports)
+            .where(eq(reports.workspaceId, wsId))
+            .returning({ id: reports.id });
+          const delFeedback = await db
+            .delete(pilotFeedback)
+            .where(eq(pilotFeedback.workspaceId, wsId))
+            .returning({ id: pilotFeedback.id });
+
+          deletedSummary.series = delSeries.length;
+          deletedSummary.analyticsImports = delImports.length;
+          deletedSummary.reports = delReports.length;
+          deletedSummary.pilotFeedback = delFeedback.length;
+        }
+
+        await recordAuditLog({
+          workspaceId: wsId,
+          userId: req.authUser!.id,
+          action: 'workspace.data_purged',
+          resourceType: 'workspace',
+          resourceId: String(wsId),
+          details: { scope: parsed.data.scope, deletedSummary },
+          ipAddress: req.ip,
+        });
+
+        return res.json({
+          purged: true,
+          scope: parsed.data.scope,
+          deletedSummary,
+        });
+      } catch (error) {
+        console.error('Purge workspace data error:', error);
+        return res.status(500).json({ error: 'Unable to delete workspace data.' });
+      }
+    }
+  );
 
   return router;
 }

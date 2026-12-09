@@ -35,6 +35,8 @@ import {
 } from '../lib/utils.ts';
 import { Button, Card, EmptyState, Input, Select, SkeletonRows } from '../components/ui/primitives.tsx';
 import { CsvImportModal } from '../components/analytics/CsvImportModal.tsx';
+import { DataSourceBanner, type DataSourceOption } from '../components/analytics/DataSourceBanner.tsx';
+import { PilotChecklistCard } from '../components/pilot/PilotChecklistCard.tsx';
 import { toast } from 'sonner';
 
 const TOOLTIP_STYLE = {
@@ -52,6 +54,8 @@ export function OverviewPage() {
   const [episodeId, setEpisodeId] = useState<string>('');
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
+  const [dataSource, setDataSource] = useState<DataSourceOption | ''>('');
+  const [importId, setImportId] = useState<string>('');
   const [importOpen, setImportOpen] = useState(false);
 
   const queryParams = new URLSearchParams();
@@ -59,9 +63,11 @@ export function OverviewPage() {
   if (episodeId) queryParams.set('episodeId', episodeId);
   if (startDate) queryParams.set('startDate', startDate);
   if (endDate) queryParams.set('endDate', endDate);
+  if (dataSource) queryParams.set('dataSource', dataSource);
+  if (importId) queryParams.set('importId', importId);
 
   const overviewQuery = useQuery({
-    queryKey: ['overview', activeWorkspace?.id, seriesId, episodeId, startDate, endDate],
+    queryKey: ['overview', activeWorkspace?.id, seriesId, episodeId, startDate, endDate, dataSource, importId],
     queryFn: () => apiRequest<any>(`/api/dashboard/overview?${queryParams.toString()}`),
     enabled: !!activeWorkspace,
   });
@@ -74,6 +80,8 @@ export function OverviewPage() {
           reportType: 'Executive Summary',
           seriesId: seriesId ? Number(seriesId) : null,
           episodeId: episodeId ? Number(episodeId) : null,
+          dataSource: dataSource || overviewQuery.data?.dataSourceMeta?.activeSource || undefined,
+          importId: importId ? Number(importId) : null,
           dateRangeLabel:
             startDate || endDate
               ? `${startDate || 'Start'} to ${endDate || 'Present'}`
@@ -106,11 +114,6 @@ export function OverviewPage() {
           <h1 className="text-2xl sm:text-3xl font-bold text-[#F8FAFC]">Executive Overview</h1>
           <p className="text-sm text-[#94A3B8] mt-1">
             Track episode retention, viewer drop-offs, continuation, and monetization performance.
-            {data?.isDemoDataset && (
-              <span className="text-[#F5B942] ml-2">
-                · Displaying explicitly labelled Simulated Demo Data
-              </span>
-            )}
           </p>
         </div>
 
@@ -130,6 +133,19 @@ export function OverviewPage() {
           </Button>
         </div>
       </div>
+
+      {/* Explicit Data Source Indicator & Switcher */}
+      <DataSourceBanner
+        meta={data?.dataSourceMeta}
+        selectedSource={dataSource}
+        onSourceChange={setDataSource}
+        selectedImportId={importId}
+        onImportIdChange={setImportId}
+        metricDefinitions={data?.metricDefinitions}
+      />
+
+      {/* Guided Studio Pilot Onboarding & Readiness */}
+      <PilotChecklistCard defaultExpanded={false} />
 
       {/* Filter Bar */}
       <Card className="p-4">
@@ -249,17 +265,22 @@ export function OverviewPage() {
           {/* KPI Grid */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <KpiCard label="Total Series" value={formatNumber(kpis.totalSeries)} sub="Active studio catalog" />
-            <KpiCard label="Total Episodes" value={formatNumber(kpis.totalEpisodes)} sub="Tracked episodes" />
             <KpiCard
               label="Total Views"
               value={formatCompactNumber(kpis.totalViews)}
-              sub={`${formatNumber(kpis.totalViews)} measured`}
+              sub={`${formatNumber(kpis.totalViews)} measured across ${kpis.trackedAnalyticsEpisodes ?? kpis.totalEpisodes} eps`}
             />
             <KpiCard
               label="Avg Completion Rate"
               value={formatPercent(kpis.avgCompletionRate)}
               accent="text-[#7C5CFC]"
-              sub="Calculated from supplied data"
+              sub="Completed / eligible views"
+            />
+            <KpiCard
+              label="Avg Audience Retention"
+              value={formatPercent(kpis.avgRetentionPercent)}
+              accent="text-[#35A7FF]"
+              sub="Mean across supplied checkpoints"
             />
             <KpiCard
               label="Avg Watch Duration"
@@ -278,12 +299,18 @@ export function OverviewPage() {
               accent="text-[#21C58E]"
               sub="Paid conversions / paywall views"
             />
-            {kpis.estimatedRevenue !== null && (
+            {kpis.estimatedRevenue !== null ? (
               <KpiCard
-                label="Estimated Revenue"
+                label="Total Revenue"
                 value={formatCurrency(kpis.estimatedRevenue)}
                 accent="text-[#21C58E]"
                 sub={data.isDemoDataset ? 'Simulated demo revenue' : 'Supplied revenue rows'}
+              />
+            ) : (
+              <KpiCard
+                label="Rewatch Rate"
+                value={formatPercent(kpis.avgRewatchRate)}
+                sub="Rewatches / eligible views"
               />
             )}
           </div>
@@ -544,6 +571,7 @@ export function OverviewPage() {
         onClose={() => setImportOpen(false)}
         seriesList={seriesList}
         defaultSeriesId={seriesId ? Number(seriesId) : seriesList[0]?.id}
+        onImported={() => setDataSource('uploaded')}
       />
     </div>
   );

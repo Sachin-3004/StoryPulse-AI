@@ -1,13 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
   Download,
   FileSpreadsheet,
+  Lock,
+  MessageSquare,
   Plug,
   Save,
   Shield,
+  Star,
   Trash2,
   Upload,
   UserPlus,
@@ -25,6 +29,7 @@ import {
   SkeletonRows,
 } from '../components/ui/primitives.tsx';
 import { CsvImportModal } from '../components/analytics/CsvImportModal.tsx';
+import { PilotChecklistCard } from '../components/pilot/PilotChecklistCard.tsx';
 import { toast } from 'sonner';
 
 // ============================================================================
@@ -466,9 +471,60 @@ export function SettingsPage() {
     onError: (err: any) => toast.error(err?.message || 'Unable to update settings'),
   });
 
+  const [purgeModalScope, setPurgeModalScope] = useState<'uploaded_data' | 'all_workspace_data' | null>(null);
+  const [purgeConfirmText, setPurgeConfirmText] = useState('');
+
+  const pilotStatusQuery = useQuery({
+    queryKey: ['pilot-status', activeWorkspace?.id],
+    queryFn: () => apiRequest<{ readiness: any; feedbackSummary: any }>('/api/pilot/status'),
+    enabled: !!activeWorkspace,
+  });
+
+  const feedbackQuery = useQuery({
+    queryKey: ['pilot-feedback', activeWorkspace?.id],
+    queryFn: () => apiRequest<{ feedback: any[]; summary: any }>('/api/pilot/feedback'),
+    enabled: !!activeWorkspace,
+  });
+
+  const updateFeedbackStatusMutation = useMutation({
+    mutationFn: ({ id, status }: { id: number; status: string }) =>
+      apiRequest(`/api/pilot/feedback/${id}`, { method: 'PUT', body: { status } }),
+    onSuccess: () => {
+      toast.success('Feedback status updated');
+      queryClient.invalidateQueries({ queryKey: ['pilot-feedback'] });
+      queryClient.invalidateQueries({ queryKey: ['pilot-status'] });
+    },
+    onError: (err: any) => toast.error(err?.message || 'Unable to update feedback status'),
+  });
+
+  const purgeDataMutation = useMutation({
+    mutationFn: () =>
+      apiRequest<{ purged: boolean; deletedSummary: Record<string, number> }>(
+        '/api/workspaces/current/purge-data',
+        {
+          method: 'POST',
+          body: {
+            scope: purgeModalScope,
+            confirmationText: purgeConfirmText.trim(),
+          },
+        }
+      ),
+    onSuccess: (res) => {
+      const totalRemoved = Object.values(res.deletedSummary || {}).reduce((a, b) => a + b, 0);
+      toast.success(`Workspace data deleted (${totalRemoved} top-level records removed)`);
+      setPurgeModalScope(null);
+      setPurgeConfirmText('');
+      queryClient.invalidateQueries();
+    },
+    onError: (err: any) => toast.error(err?.message || 'Unable to delete workspace data'),
+  });
+
   const canAdmin = ['Owner', 'Admin'].includes(activeWorkspace?.role || '');
   const sub = settingsQuery.data?.subscription;
   const recentImports: any[] = settingsQuery.data?.recentImports ?? [];
+  const privacyPolicy = pilotStatusQuery.data?.readiness?.privacyAndRetention;
+  const feedbackItems: any[] = feedbackQuery.data?.feedback ?? [];
+  const feedbackStats = feedbackQuery.data?.summary;
 
   if (settingsQuery.isLoading) return <SkeletonRows rows={5} />;
 
@@ -637,6 +693,226 @@ export function SettingsPage() {
           </Card>
         </div>
       </div>
+
+      {/* Pilot Workspace Status & Real Activity Tracker */}
+      <PilotChecklistCard defaultExpanded showActivityGrid />
+
+      {/* Pilot Feedback Log */}
+      <Card className="p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/[0.08]">
+          <div>
+            <h2 className="text-base font-semibold text-[#F8FAFC] flex items-center gap-2">
+              <MessageSquare className="w-4 h-4 text-[#35A7FF]" />
+              Studio Pilot Feedback Log
+            </h2>
+            <p className="text-xs text-[#94A3B8] mt-0.5">
+              Contextual feedback submitted by writers, analysts, and executives using the top-bar
+              Pilot Feedback button.
+            </p>
+          </div>
+          {feedbackStats && (
+            <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums">
+              <span className="text-[#CBD5E1]">{feedbackStats.totalCount} total</span>
+              <span className="text-[#F5B942]">
+                Avg Rating: {feedbackStats.averageRating !== null ? `${feedbackStats.averageRating}/5` : 'N/A'}
+              </span>
+              {feedbackStats.weeklyAdoptionYesPercent !== null && (
+                <span className="text-[#21C58E]">
+                  Weekly Fit: {feedbackStats.weeklyAdoptionYesPercent}%
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {feedbackItems.length === 0 ? (
+          <p className="text-xs text-[#64748B] py-4">
+            No pilot feedback submitted yet. Use the &ldquo;Pilot Feedback&rdquo; button in the top
+            navigation bar on any page to log observations or accuracy notes.
+          </p>
+        ) : (
+          <div className="divide-y divide-white/[0.06]">
+            {feedbackItems.map((fb) => (
+              <div
+                key={fb.id}
+                className="py-3.5 first:pt-0 last:pb-0 flex flex-col md:flex-row md:items-start justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2 py-0.5 rounded bg-[#7C5CFC]/15 text-[#A78BFA] border border-[#7C5CFC]/30 font-medium">
+                      {fb.category}
+                    </span>
+                    <span className="inline-flex items-center gap-0.5 font-mono text-[#F5B942]">
+                      <Star className="w-3 h-3 fill-[#F5B942]" />
+                      {fb.rating}/5
+                    </span>
+                    <span className="font-mono text-[#35A7FF]">
+                      {fb.pageTitle} ({fb.pagePath})
+                    </span>
+                    {fb.contextLabel && (
+                      <span className="text-[#94A3B8]">· {fb.contextLabel}</span>
+                    )}
+                    {typeof fb.wouldUseWeekly === 'boolean' && (
+                      <span
+                        className={
+                          fb.wouldUseWeekly ? 'text-[#21C58E]' : 'text-[#F06464]'
+                        }
+                      >
+                        · Weekly fit: {fb.wouldUseWeekly ? 'Yes' : 'No'}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[#CBD5E1] leading-relaxed">{fb.comment}</p>
+                  <div className="text-[11px] text-[#64748B]">
+                    {fb.authorName} ({fb.authorEmail}) · {formatDateShort(fb.createdAt)}
+                  </div>
+                </div>
+
+                <div className="shrink-0">
+                  {canAdmin ? (
+                    <Select
+                      className="w-28 h-8 text-xs"
+                      value={fb.status}
+                      onChange={(e) =>
+                        updateFeedbackStatusMutation.mutate({ id: fb.id, status: e.target.value })
+                      }
+                    >
+                      {['Open', 'Reviewed', 'Resolved'].map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </Select>
+                  ) : (
+                    <span className="font-mono text-[11px] text-[#94A3B8]">{fb.status}</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {/* Data Privacy, Retention Summary & Workspace Data Deletion */}
+      <Card className="p-6 space-y-5">
+        <div>
+          <h2 className="text-base font-semibold text-[#F8FAFC] flex items-center gap-2">
+            <Lock className="w-4 h-4 text-[#21C58E]" />
+            Data Privacy, Retention & Deletion Controls
+          </h2>
+          <p className="text-xs text-[#94A3B8] mt-0.5">
+            Transparent summary of how StoryPulse AI stores, isolates, processes, and deletes studio
+            data.
+          </p>
+        </div>
+
+        {privacyPolicy && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs">
+            {[
+              ['Workspace Data Isolation', privacyPolicy.workspaceIsolation],
+              ['Server-Side AI Processing', privacyPolicy.aiDataHandling],
+              ['Data Retention Policy', privacyPolicy.retentionPolicy],
+              ['Demo vs. Studio Separation', privacyPolicy.demoSeparation],
+            ].map(([heading, body]) => (
+              <div
+                key={heading}
+                className="p-3.5 rounded-lg bg-[#0B1020] border border-white/[0.06] space-y-1"
+              >
+                <div className="font-semibold text-[#F8FAFC]">{heading}</div>
+                <p className="text-[#94A3B8] leading-relaxed">{body}</p>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {canAdmin && (
+          <div className="pt-4 border-t border-[#F06464]/20 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="text-xs font-semibold text-[#F06464] flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Permanent Workspace Data Deletion (Owner / Admin Only)
+              </div>
+              <p className="text-xs text-[#94A3B8] max-w-2xl leading-relaxed">
+                Immediately remove uploaded CSV analytics, custom series, screenplays, Story AI
+                assessments, correlation hypotheses, experiments, and pilot feedback from PostgreSQL
+                for this workspace.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setPurgeConfirmText('');
+                  setPurgeModalScope('uploaded_data');
+                }}
+              >
+                <Trash2 className="w-3.5 h-3.5 text-[#F06464]" />
+                Delete Uploaded Studio Data
+              </Button>
+              {!activeWorkspace?.isDemo && (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => {
+                    setPurgeConfirmText('');
+                    setPurgeModalScope('all_workspace_data');
+                  }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Clear All Workspace Data
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </Card>
+
+      {/* Typed Confirmation Modal for Data Deletion */}
+      <Modal
+        open={!!purgeModalScope}
+        onClose={() => setPurgeModalScope(null)}
+        title={
+          purgeModalScope === 'all_workspace_data'
+            ? 'Clear All Workspace Data'
+            : 'Delete Uploaded Studio Data'
+        }
+        description="This action permanently deletes matching records from Cloud SQL PostgreSQL and cannot be undone."
+      >
+        <div className="space-y-4 text-xs">
+          <div className="p-3 rounded-lg bg-[#F06464]/10 border border-[#F06464]/30 text-[#FCA5A5] leading-relaxed">
+            {purgeModalScope === 'all_workspace_data'
+              ? `All series, episodes, analytics CSVs, scripts, Story AI analyses, correlations, experiments, reports, and pilot feedback in "${activeWorkspace?.name}" will be permanently removed.`
+              : `All non-demo uploaded CSV imports, custom series, uploaded scripts, Story AI analyses, custom experiments, and pilot feedback in "${activeWorkspace?.name}" will be permanently removed.`}
+          </div>
+
+          <div>
+            <label className="block text-[#94A3B8] mb-1.5">
+              Type <strong className="font-mono text-[#F8FAFC]">DELETE</strong> below to confirm:
+            </label>
+            <Input
+              placeholder="DELETE"
+              value={purgeConfirmText}
+              onChange={(e) => setPurgeConfirmText(e.target.value)}
+            />
+          </div>
+
+          <div className="flex justify-end gap-3 pt-2">
+            <Button type="button" variant="outline" onClick={() => setPurgeModalScope(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              disabled={purgeConfirmText.trim() !== 'DELETE' || purgeDataMutation.isPending}
+              onClick={() => purgeDataMutation.mutate()}
+            >
+              {purgeDataMutation.isPending ? 'Deleting...' : 'Permanently Delete Data'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

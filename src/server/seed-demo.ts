@@ -794,11 +794,17 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
         .values({
           workspaceId: workspace.id,
           episodeId: createdEp.id,
+          scriptTitle: `${ep.title} — Production Draft`,
+          versionNumber: 1,
+          versionLabel: 'v1 — Original Draft',
+          estimatedDurationSeconds: ep.duration,
           fileName: `the_last_promise_ep0${ep.num}.txt`,
           fileType: 'txt',
           fileSizeBytes: Buffer.byteLength(ep.scriptText, 'utf8'),
           extractedText: ep.scriptText,
           wordCount: ep.scriptText.split(/\s+/).filter(Boolean).length,
+          validationStatus: 'valid',
+          isActive: true,
           uploadedByUserId: demoUser.id,
         })
         .returning();
@@ -816,7 +822,11 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       episodeId: ep1Id,
       scriptId: scriptMap.get(1) ?? null,
+      scriptVersionNumber: 1,
       modelName: 'gemini-4-hydrogen',
+      rubricVersion: 'v2.0',
+      overallScore: 88.6,
+      isDemoData: true,
       episodeSummary:
         'Meera receives an impossible voice note from Arjun three years after his presumed death, discovers it originated at her fiancé Vikram’s shipyard, and is intercepted on Napier Bridge by Arjun’s brother.',
       openingHook: {
@@ -838,6 +848,16 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
         score: 89,
         observation: 'Tight beat progression every 20–30 seconds suited to vertical mobile viewing.',
         evidence: 'Transitions cleanly from bridge opening (00:00) to banquet flashback (00:18), token discovery (00:45), metadata reveal (01:15), and sedan arrival (01:42).',
+      },
+      characterDevelopment: {
+        score: 86,
+        observation: 'Meera acts decisively under shock, moving from passive fiancé to active investigator within two minutes.',
+        evidence: '[01:15] Instead of calling Vikram for reassurance, Meera checks the voice-note GPS metadata herself on the bridge.',
+      },
+      dialogueQuality: {
+        score: 88,
+        observation: 'Lean, subtext-heavy lines with zero wasted exposition; every sentence advances stakes.',
+        evidence: '[01:42] KARTHIK: "Get in now, Meera. Vikram knows you listened to the message."',
       },
       cliffhanger: {
         score: 92,
@@ -869,7 +889,11 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       episodeId: ep4Id,
       scriptId: scriptMap.get(4) ?? null,
+      scriptVersionNumber: 1,
       modelName: 'gemini-4-hydrogen',
+      rubricVersion: 'v2.0',
+      overallScore: 73.1,
+      isDemoData: true,
       episodeSummary:
         'After a slow archive-room opening, Meera confronts Detective Ramesh about the closed ferry inquiry and learns her father signed the transfer while Arjun was photographed alive in Kochi.',
       openingHook: {
@@ -891,6 +915,16 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
         score: 58,
         observation: 'Front-loaded exposition slows the first quarter; middle and final act tighten considerably.',
         evidence: 'Zero active dramatic question until [00:26], followed by strong sequential beats at [00:44], [01:20], and [01:54].',
+      },
+      characterDevelopment: {
+        score: 81,
+        observation: 'Ramesh shifts from weary bureaucrat to reluctant protector while Meera’s trust in her father fractures on screen.',
+        evidence: '[01:54] Ramesh locks the archive door himself to give Meera the burner phone, reversing his earlier institutional defensiveness.',
+      },
+      dialogueQuality: {
+        score: 79,
+        observation: 'Opening clerk small talk feels filler-heavy, but the confrontation dialogue hits with crisp emotional economy.',
+        evidence: '[00:44] RAMESH: "Because the twelfth day would have sent your father to Puzhal prison, Meera."',
       },
       cliffhanger: {
         score: 85,
@@ -923,7 +957,11 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       episodeId: ep9Id,
       scriptId: scriptMap.get(9) ?? null,
+      scriptVersionNumber: 1,
       modelName: 'gemini-4-hydrogen',
+      rubricVersion: 'v2.0',
+      overallScore: 50.6,
+      isDemoData: true,
       episodeSummary:
         'After an urgent opening about Vikram moving the wedding registry forward, Meera and Arjun spend most of the episode discussing maritime compliance procedure before ending quietly in a hallway.',
       openingHook: {
@@ -945,6 +983,16 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
         score: 39,
         observation: 'Severe mid-episode drag: nearly a full minute of static seated dialogue scrolling through spreadsheets.',
         evidence: '[00:18–01:28] Arjun scrolls through shipping tariffs and insurance deductibles on a sofa.',
+      },
+      characterDevelopment: {
+        score: 56,
+        observation: 'Meera’s moral conflict over protecting her father is authentic, but Arjun behaves passively despite the imminent 7 AM deadline.',
+        evidence: '[01:28] MEERA: "If we publish everything, my father loses his name." vs. Arjun deferring action to morning.',
+      },
+      dialogueQuality: {
+        score: 43,
+        observation: 'Dense legal and shipping terminology reads like an administrative brief rather than high-stakes vertical drama dialogue.',
+        evidence: '[00:18] ARJUN: "...review section fourteen of the maritime indemnity clause... submit Annex B, then wait for the deputy registrar."',
       },
       cliffhanger: {
         score: 34,
@@ -981,6 +1029,10 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       seriesId: lastPromise.id,
       episodeId: ep9Id,
+      scriptId: scriptMap.get(9) ?? null,
+      scriptVersionNumber: 1,
+      dataSource: 'demo',
+      datasetLabel: 'Simulated Demo Data',
       insightCategory: 'correlation',
       title: 'Mid-episode legal exposition coincides with steepest audience drop on Episode 09',
       measuredEvidence:
@@ -989,14 +1041,27 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
         'Script lines [00:18–01:28] shift from urgent confrontation to static seated dialogue reviewing maritime indemnity clauses, Annex B, and shipping spreadsheets.',
       combinedInterpretation:
         'The abrupt slowdown from ticking-clock urgency into seated legal exposition coincides directly with the 25%–50% drop-off window and is worth investigating as a primary contributor to mid-episode viewer exit.',
-      confidenceLevel: 'High',
+      confidenceLevel: 'Strong observational support',
+      alternativeExplanations: [
+        'Mid-season viewer fatigue around Episode 09 or slower edit/camera rhythm during the apartment scene may independently increase drop-off.',
+        'Mobile push notification timing or ad-acquired audience mismatch on Episode 09 release day could have lowered mid-episode patience.',
+      ],
+      dataLimitations: [
+        'Observational correlation across a single episode release — requires an Experiment Lab comparison to verify whether trimming exposition improves retention.',
+        'Derived from Simulated Demo Data for walkthrough purposes; upload your studio CSV to evaluate real audience behaviour.',
+      ],
       suggestedExperiment:
         'Compress the legal exposition to under 15 seconds of active movement and test whether 50% retention and Episode 09 completion rise in a follow-up release.',
+      isDemoData: true,
     },
     {
       workspaceId: workspace.id,
       seriesId: lastPromise.id,
       episodeId: ep9Id,
+      scriptId: scriptMap.get(9) ?? null,
+      scriptVersionNumber: 1,
+      dataSource: 'demo',
+      datasetLabel: 'Simulated Demo Data',
       insightCategory: 'hypothesis',
       title: 'Soft hallway ending may be associated with Episode 09 continuation and paywall dip',
       measuredEvidence:
@@ -1005,14 +1070,27 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
         'Episode 09 ends at [01:52] with Arjun closing his laptop and saying "Get ten minutes of rest. We\'ll leave at six-thirty" before a fade-out.',
       combinedInterpretation:
         'Compared with surrounding episodes that end on active threats or discoveries, Episode 09’s low-tension transition may reduce viewers’ urgency to cross the paywall into Episode 10.',
-      confidenceLevel: 'High',
+      confidenceLevel: 'Moderate evidence',
+      alternativeExplanations: [
+        'Paywall pricing tier, coin bundle depletion after Episode 08, or checkout UI friction could depress Episode 09 conversion independently of the cliffhanger.',
+        'Lower mid-episode retention left a smaller high-intent audience reaching the final 15 seconds.',
+      ],
+      dataLimitations: [
+        'Paywall pricing and viewer coin-balance cohorts are not captured in episode-level CSV exports.',
+        'Observational correlation only — test an alternate ending in Experiment Lab before attributing conversion changes to the cliffhanger.',
+      ],
       suggestedExperiment:
         'Test an alternate final 15 seconds ending on Vikram texting a photo of Meera’s father arriving early at the registry.',
+      isDemoData: true,
     },
     {
       workspaceId: workspace.id,
       seriesId: lastPromise.id,
       episodeId: ep4Id,
+      scriptId: scriptMap.get(4) ?? null,
+      scriptVersionNumber: 1,
+      dataSource: 'demo',
+      datasetLabel: 'Simulated Demo Data',
       insightCategory: 'correlation',
       title: 'Slow 26-second procedural opening aligns with early exit on Episode 04',
       measuredEvidence:
@@ -1021,9 +1099,18 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
         'Script opening [00:00–00:25] focuses on Detective Ramesh pouring coffee and discussing unindexed 2022 traffic logs before Meera enters at [00:26].',
       combinedInterpretation:
         'Because viewers who stayed past the 25% mark remained highly engaged through the Kochi photo reveal, the delayed entry of Meera and the central conflict is a strong candidate hypothesis for the early drop-off.',
-      confidenceLevel: 'High',
+      confidenceLevel: 'Strong observational support',
+      alternativeExplanations: [
+        'Auto-play transition behavior from Episode 03 or thumbnail/title expectations may contribute to 0–10s swipe-aways.',
+        'Audio mix, lighting contrast, or opening shot framing in the archive room could reduce initial visual hook independently of dialogue.',
+      ],
+      dataLimitations: [
+        'Retention checkpoints are sampled at 10s and 25% rather than second-by-second playback telemetry.',
+        'Observational correlation only — verify with a recut opening test in Experiment Lab.',
+      ],
       suggestedExperiment:
         'Recut Episode 04 to start cold on Meera slamming the burned ferry ticket on Ramesh’s desk and measure 10-second and 25% retention delta.',
+      isDemoData: true,
     },
   ]);
 
@@ -1114,13 +1201,21 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       seriesId: lastPromise.id,
       episodeId: ep4Id,
+      baselineScriptId: scriptMap.get(4) ?? null,
+      revisedScriptId: null,
       name: 'Ep 04 Cold-Open Conflict Recut',
+      changeCategory: 'Opening Hook',
       hypothesis:
         'Removing the 25-second archive filing intro and opening immediately on Meera confronting Detective Ramesh may improve 10-second retention and overall completion.',
+      expectedOutcome:
+        'Lift 10-second retention above 86% and push overall completion past 62% without hurting Ep 05 continuation.',
       originalVersion: 'Archive room coffee + traffic log dialogue (00:00–00:25) before Meera enters.',
       testVersion: 'Cold open on Meera slamming the burned ferry ticket onto Ramesh’s desk at 00:02.',
-      primarySuccessMetric: '10-Second Retention Rate',
+      primarySuccessMetric: '10-Second Retention (%)',
+      secondaryMetrics: ['Completion Rate (%)', 'Next-Episode Continuation Rate (%)'],
       comparisonDesign: 'Before-and-After Observational Comparison',
+      isControlledAbTest: false,
+      isDemoData: true,
       startDate: '2026-10-15',
       endDate: '2026-10-29',
       status: 'Completed',
@@ -1134,9 +1229,12 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       experimentId: exp1.id,
       metricName: '10-Second Retention (%)',
+      metricUnit: '%',
       baselineValue: 78.4,
       testValue: 89.6,
       deltaAbsolute: 11.2,
+      deltaRelativePercent: 14.29,
+      comparisonIntegrityLabel: 'Observational Comparison (Not Randomized A/B)',
       sampleSizeBaseline: 34200,
       sampleSizeTest: 31800,
       notes: 'Observed in post-recut release window (simulated demo data).',
@@ -1145,9 +1243,12 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       experimentId: exp1.id,
       metricName: 'Completion Rate (%)',
+      metricUnit: '%',
       baselineValue: 53.6,
       testValue: 64.1,
       deltaAbsolute: 10.5,
+      deltaRelativePercent: 19.59,
+      comparisonIntegrityLabel: 'Observational Comparison (Not Randomized A/B)',
       sampleSizeBaseline: 34200,
       sampleSizeTest: 31800,
       notes: 'Observed in post-recut release window (simulated demo data).',
@@ -1159,13 +1260,21 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       seriesId: lastPromise.id,
       episodeId: ep9Id,
+      baselineScriptId: scriptMap.get(9) ?? null,
+      revisedScriptId: null,
       name: 'Ep 09 Dialogue Compression & Registry Cliffhanger',
+      changeCategory: 'Dialogue Compression',
       hypothesis:
         'Cutting the 55-second legal compliance monologue and ending on Vikram’s live threat may reduce the 25%–50% drop-off and lift Episode 10 continuation.',
+      expectedOutcome:
+        'Reduce 25%–50% midpoint drop-off by at least 8 percentage points and raise Episode 10 continuation above 66%.',
       originalVersion: 'Seated maritime indemnity conversation followed by quiet hallway fade-out.',
       testVersion: '12-second walk-and-talk briefing while wiring Meera’s lapel mic, ending on live photo from registry.',
-      primarySuccessMetric: 'Next-Episode Continuation Rate',
+      primarySuccessMetric: 'Next-Episode Continuation Rate (%)',
+      secondaryMetrics: ['50% Midpoint Retention (%)', 'Paywall Conversion Rate (%)'],
       comparisonDesign: 'Before-and-After Observational Comparison',
+      isControlledAbTest: false,
+      isDemoData: true,
       startDate: '2026-11-05',
       endDate: '2026-11-25',
       status: 'Running',
@@ -1176,13 +1285,21 @@ async function runDemoSeed(): Promise<{ workspaceId: number; demoUserId: number 
       workspaceId: workspace.id,
       seriesId: lastPromise.id,
       episodeId: ep1Id,
+      baselineScriptId: scriptMap.get(1) ?? null,
+      revisedScriptId: null,
       name: 'Ep 01 Audio Waveform Teaser Hook',
+      changeCategory: 'Opening Hook',
       hypothesis:
         'Overlaying the timestamped harbor audio waveform during the opening 3 seconds may increase rewatch and 10s retention.',
+      expectedOutcome:
+        'Push 10-second retention above 95% and improve rewatch rate on social-acquired viewers.',
       originalVersion: 'Wide rain shot of Napier Bridge before Meera lifts phone.',
       testVersion: 'Tight vertical close-up of incoming unknown voice note waveform at 00:00.',
-      primarySuccessMetric: 'Completion Rate',
-      comparisonDesign: 'Before-and-After Observational Comparison',
+      primarySuccessMetric: 'Completion Rate (%)',
+      secondaryMetrics: ['10-Second Retention (%)', 'Rewatch Rate (%)'],
+      comparisonDesign: 'Cohort / Release-Window Comparison',
+      isControlledAbTest: false,
+      isDemoData: true,
       startDate: '2026-12-01',
       endDate: '2026-12-20',
       status: 'Planned',

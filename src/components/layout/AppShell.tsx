@@ -15,6 +15,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquarePlus,
   Plug,
   Plus,
   Settings,
@@ -26,6 +27,7 @@ import { useAuth } from '../../context/AuthContext.tsx';
 import { apiRequest } from '../../lib/api.ts';
 import { cn, formatDateShort } from '../../lib/utils.ts';
 import { Button, Input, Modal, Select } from '../ui/primitives.tsx';
+import { PilotFeedbackModal } from '../pilot/PilotFeedbackModal.tsx';
 import { toast } from 'sonner';
 
 const NAV_ITEMS = [
@@ -64,6 +66,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [newWsOpen, setNewWsOpen] = useState(false);
   const [newWsName, setNewWsName] = useState('');
   const [newWsType, setNewWsType] = useState('Microdrama Production Studio');
@@ -368,6 +371,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <button
               type="button"
+              onClick={() => setFeedbackOpen(true)}
+              aria-label="Submit Pilot Feedback"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-[#CBD5E1] bg-[#151E33] hover:bg-[#1A2540] border border-white/[0.08] transition-colors"
+            >
+              <MessageSquarePlus className="w-3.5 h-3.5 text-[#7C5CFC]" />
+              <span className="hidden sm:inline">Pilot Feedback</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setHelpOpen(true)}
               aria-label="Help Centre"
               className="p-2 rounded-lg text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-white/[0.06] transition-colors"
@@ -528,6 +541,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
         </form>
       </Modal>
+
+      <PilotFeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+        pageTitle={currentTitle}
+      />
     </div>
   );
 }

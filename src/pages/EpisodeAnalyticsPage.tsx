@@ -22,6 +22,7 @@ import {
 } from '../lib/utils.ts';
 import { Button, Card, EmptyState, Select, SkeletonRows } from '../components/ui/primitives.tsx';
 import { CsvImportModal } from '../components/analytics/CsvImportModal.tsx';
+import { DataSourceBanner, type DataSourceOption } from '../components/analytics/DataSourceBanner.tsx';
 import { toast } from 'sonner';
 
 const COMPARE_COLORS = ['#7C5CFC', '#35A7FF', '#21C58E', '#F5B942'];
@@ -30,6 +31,8 @@ export function EpisodeAnalyticsPage() {
   const { activeWorkspace } = useAuth();
   const navigate = useNavigate();
   const [selectedSeriesId, setSelectedSeriesId] = useState<string>('');
+  const [dataSource, setDataSource] = useState<DataSourceOption | ''>('');
+  const [importId, setImportId] = useState<string>('');
   const [comparedEpIds, setComparedEpIds] = useState<number[]>([]);
   const [importOpen, setImportOpen] = useState(false);
 
@@ -42,9 +45,18 @@ export function EpisodeAnalyticsPage() {
   const seriesList = seriesQuery.data?.series ?? [];
   const effectiveSeriesId = selectedSeriesId || (seriesList[0]?.id ? String(seriesList[0].id) : '');
 
+  const analyticsParams = new URLSearchParams();
+  if (dataSource) analyticsParams.set('dataSource', dataSource);
+  if (importId) analyticsParams.set('importId', importId);
+
   const analyticsQuery = useQuery({
-    queryKey: ['series-analytics', activeWorkspace?.id, effectiveSeriesId],
-    queryFn: () => apiRequest<any>(`/api/analytics/series/${effectiveSeriesId}`),
+    queryKey: ['series-analytics', activeWorkspace?.id, effectiveSeriesId, dataSource, importId],
+    queryFn: () =>
+      apiRequest<any>(
+        `/api/analytics/series/${effectiveSeriesId}${
+          analyticsParams.toString() ? `?${analyticsParams.toString()}` : ''
+        }`
+      ),
     enabled: !!activeWorkspace && !!effectiveSeriesId,
   });
 
@@ -95,8 +107,11 @@ export function EpisodeAnalyticsPage() {
 
   const handleExportCsv = async () => {
     try {
+      const qs = new URLSearchParams();
+      if (effectiveSeriesId) qs.set('seriesId', effectiveSeriesId);
+      if (dataSource) qs.set('dataSource', dataSource);
       await downloadAuthenticatedCsv(
-        `/api/analytics/export-csv${effectiveSeriesId ? `?seriesId=${effectiveSeriesId}` : ''}`,
+        `/api/analytics/export-csv${qs.toString() ? `?${qs.toString()}` : ''}`,
         'storypulse_episode_analytics.csv'
       );
       toast.success('Analytics CSV exported');
@@ -145,6 +160,15 @@ export function EpisodeAnalyticsPage() {
           )}
         </div>
       </div>
+
+      <DataSourceBanner
+        meta={analyticsQuery.data?.dataSourceMeta}
+        selectedSource={dataSource}
+        onSourceChange={setDataSource}
+        selectedImportId={importId}
+        onImportIdChange={setImportId}
+        metricDefinitions={analyticsQuery.data?.metricDefinitions}
+      />
 
       {seriesQuery.isLoading || analyticsQuery.isLoading ? (
         <SkeletonRows rows={6} />
@@ -280,7 +304,7 @@ export function EpisodeAnalyticsPage() {
                               seg.isLargestDrop ? 'text-[#F06464]' : 'text-[#F8FAFC]'
                             }`}
                           >
-                            -{seg.dropPercent}%
+                            -{seg.dropPercent} pp ({seg.relativeDropPercent}% rel.)
                           </div>
                           <div className="text-[11px] text-[#64748B]">
                             {seg.fromPercent}% → {seg.toPercent}%
@@ -329,6 +353,7 @@ export function EpisodeAnalyticsPage() {
                     <th className="px-4 py-3 font-medium text-right">Unique</th>
                     <th className="px-4 py-3 font-medium text-right">Avg Watch</th>
                     <th className="px-4 py-3 font-medium text-right">Completion</th>
+                    <th className="px-4 py-3 font-medium text-right">Avg Ret.</th>
                     <th className="px-4 py-3 font-medium text-right">Rewatch</th>
                     <th className="px-4 py-3 font-medium text-right">Next-Ep Cont.</th>
                     <th className="px-4 py-3 font-medium text-right">Paywall Conv.</th>
@@ -367,6 +392,9 @@ export function EpisodeAnalyticsPage() {
                         <td className="px-4 py-3 text-right font-mono tabular-nums font-semibold">
                           {formatPercent(ep.completionRate)}
                         </td>
+                        <td className="px-4 py-3 text-right font-mono tabular-nums text-[#CBD5E1]">
+                          {formatPercent(ep.averageRetentionPercent)}
+                        </td>
                         <td className="px-4 py-3 text-right font-mono tabular-nums text-[#94A3B8]">
                           {formatPercent(ep.rewatchRate)}
                         </td>
@@ -394,6 +422,7 @@ export function EpisodeAnalyticsPage() {
         onClose={() => setImportOpen(false)}
         seriesList={seriesList.map((s) => ({ id: s.id, title: s.title }))}
         defaultSeriesId={effectiveSeriesId ? Number(effectiveSeriesId) : undefined}
+        onImported={() => setDataSource('uploaded')}
       />
     </div>
   );

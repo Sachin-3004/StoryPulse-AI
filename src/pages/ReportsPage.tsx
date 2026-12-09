@@ -22,11 +22,18 @@ export function ReportsPage() {
 
   const [reportType, setReportType] = useState<string>(REPORT_TYPES[0]);
   const [seriesId, setSeriesId] = useState<string>('');
+  const [dataSource, setDataSource] = useState<'uploaded' | 'demo' | ''>('');
   const [dateRangeLabel, setDateRangeLabel] = useState<string>('All Available Dates');
 
   const seriesQuery = useQuery({
     queryKey: ['series', activeWorkspace?.id],
     queryFn: () => apiRequest<{ series: any[] }>('/api/series'),
+    enabled: !!activeWorkspace,
+  });
+
+  const datasetsQuery = useQuery({
+    queryKey: ['datasets-meta', activeWorkspace?.id],
+    queryFn: () => apiRequest<any>('/api/analytics/datasets'),
     enabled: !!activeWorkspace,
   });
 
@@ -43,6 +50,7 @@ export function ReportsPage() {
         body: {
           reportType,
           seriesId: seriesId ? Number(seriesId) : null,
+          dataSource: dataSource || datasetsQuery.data?.activeSource || undefined,
           dateRangeLabel,
         },
       }),
@@ -70,7 +78,7 @@ export function ReportsPage() {
       {canGenerate && (
         <Card className="p-5">
           <h2 className="text-base font-semibold text-[#F8FAFC] mb-4">Generate New Report</h2>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 items-end">
             <div>
               <label className="block text-xs text-[#94A3B8] mb-1">Report Type</label>
               <Select value={reportType} onChange={(e) => setReportType(e.target.value)}>
@@ -90,6 +98,23 @@ export function ReportsPage() {
                     {s.title}
                   </option>
                 ))}
+              </Select>
+            </div>
+            <div>
+              <label className="block text-xs text-[#94A3B8] mb-1">Data Source</label>
+              <Select
+                value={dataSource || datasetsQuery.data?.activeSource || 'uploaded'}
+                onChange={(e) => setDataSource(e.target.value as 'uploaded' | 'demo')}
+              >
+                {datasetsQuery.data?.hasUploadedData && (
+                  <option value="uploaded">Uploaded Dataset</option>
+                )}
+                {datasetsQuery.data?.hasDemoData && (
+                  <option value="demo">Simulated Demo Data</option>
+                )}
+                {!datasetsQuery.data?.hasUploadedData && !datasetsQuery.data?.hasDemoData && (
+                  <option value="uploaded">Uploaded Dataset</option>
+                )}
               </Select>
             </div>
             <div>
